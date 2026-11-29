@@ -69,6 +69,10 @@ async def test_a_burst_with_a_killed_worker_loses_and_double_counts_nothing(flee
         return done >= 1000 and await r.llen(rkey("processing_queue:victim")) > 0
     assert await _until(busy_victim, 60), "the victim never held a job mid-burst"
     victim.stop(signal.SIGKILL)
+    # Read once it's dead, so the list can't change. It may hold jobs taken but not yet started:
+    # those are put back without counting a recovery (only a running job counts one).
+    victim_jobs = {json.loads(x)["task_id"] for x in await r.lrange(rkey("processing_queue:victim"), 0, -1)}
+    assert victim_jobs, "the kill left jobs behind"
 
     async def all_final():
         statuses = await _statuses(r, kinds)
@@ -99,9 +103,10 @@ async def test_a_burst_with_a_killed_worker_loses_and_double_counts_nothing(flee
     assert await r.zcard(rkey("delayed_tasks")) == 0
     assert [k async for k in r.scan_iter(match=rkey("cancel:*"))] == [], "cancel requests left behind"
 
-    # The kill really cost something, and only a killed worker's running jobs ran twice.
-    recovered = [tid for tid, (_, rec) in statuses.items() if rec]
-    assert 1 <= len(recovered) <= IO and all(statuses[t][1] == "1" for t in recovered)
+    # Only the killed worker's jobs were recovered, each once, and only its running ones ran twice.
+    recovered = {tid for tid, (_, rec) in statuses.items() if rec}
+    assert recovered <= victim_jobs, "a job the killed worker didn't hold counts a recovery"
+    assert len(recovered) <= IO and all(statuses[t][1] == "1" for t in recovered)
     runs = Counter(ln[0] for ln in (ln.split() for ln in lead.runlog.read_text().splitlines()))
     assert OK <= runs["ok"] <= OK + IO, "an ok job runs once, or twice if it was running when its worker died"
     assert 2 * FLAKY <= runs["flaky"] <= 2 * FLAKY + IO
