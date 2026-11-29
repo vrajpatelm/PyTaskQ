@@ -638,14 +638,14 @@ async def test_d4_replay_starts_rate_limit_waits_over(client, r):
 class RealWorker:
     """A real `pytaskq worker` process on the real Redis, logging task runs to runs.log."""
 
-    def __init__(self, url, tmp_path, name=None, io=4):
+    def __init__(self, url, tmp_path, name=None, io=4, app="tests.v060_tasks:queue", env=None):
         import sys as _sys
         self.url, self.runlog = url, tmp_path / "runs.log"
         self.env = {**os.environ, "REDIS_URL": url, "PYTASKQ_AUTH": "off",
                     "PYTHONPATH": os.pathsep.join(filter(None, [os.getcwd(), os.environ.get("PYTHONPATH")])),
                     "RUNLOG": str(self.runlog), "WORKER_IO_WORKERS": str(io), "WORKER_CPU_WORKERS": "1",
-                    "PYTHONUNBUFFERED": "1"}
-        args = [_sys.executable, "-m", "pytaskq", "worker", "--app", "tests.v060_tasks:queue"]
+                    "PYTHONUNBUFFERED": "1", **(env or {})}
+        args = [_sys.executable, "-m", "pytaskq", "worker", "--app", app]
         if name:
             args += ["--name", name]
         self.log = open(tmp_path / f"worker-{name or 'x'}-{time.time()}.log", "w")

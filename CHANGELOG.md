@@ -14,8 +14,16 @@ All notable changes to PyTaskQ. Versions follow [semantic versioning](https://se
 - With `LOOP_BLOCK_GIVE_UP` set, a paused process (VM pause, SIGSTOP, laptop sleep) stopped its worker on resume, and a slow heartbeat was reported as a frozen worker. Only time the heartbeat thread itself was running counts toward a blocked event loop now.
 - `app.wait()` called from inside jobs kept one entry per job forever. The "warned once" flag now lives on the job.
 
+### Security
+- With `ENVIRONMENT=production`, `/openapi.json` is turned off too. Only `/docs` and `/redoc` were, so anyone could still read every route and field from the schema without signing in.
+
 ### Changed
 - The worker's per-run state is reset by one function, `worker.reset_run_state()`, used by the worker and the tests; a test fails if new state isn't reset.
+
+### Tests
+- Every Lua script is tested directly: each return code, a re-sent call, a stale attempt and a key of the wrong type.
+- Every API route declares who may call it; a test reads the rule the app really enforces, fails on a route without one, and checks 401 and 403 on real requests.
+- Workflows and a 5,000-job burst run on real workers with one killed mid-way: nothing is lost or counted twice.
 
 ## 0.7.0 — 2026-11-28
 

@@ -343,3 +343,33 @@ def test_every_module_level_container_of_the_worker_is_reset_or_process_wide():
         elif isinstance(now, (dict, set, list)) and now:
             left.append(name)
     assert not left, f"not reset by reset_run_state() (reset them, or list them in _PROCESS_STATE): {left}"
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Production describes the API to nobody
+# ═════════════════════════════════════════════════════════════════════════════
+
+_DOC_PATHS = ("/openapi.json", "/docs", "/redoc")
+_PROBE = (
+    "import json; from fastapi.testclient import TestClient; from pytaskq.main import app; "
+    "c = TestClient(app); print(json.dumps({p: c.get(p).status_code for p in %r}))" % (_DOC_PATHS,)
+)
+
+
+def _doc_status(environment: str) -> dict:
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    env = {**os.environ, "ENVIRONMENT": environment, "PYTASKQ_AUTH": "off"}
+    out = subprocess.run([sys.executable, "-c", _PROBE], env=env, capture_output=True, text=True, timeout=60,
+                         cwd=Path(__file__).resolve().parents[1], check=True)
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_production_serves_no_api_schema_or_docs():
+    assert _doc_status("production") == {p: 404 for p in _DOC_PATHS}
+
+
+def test_development_still_serves_the_api_schema_and_docs():
+    assert _doc_status("development") == {p: 200 for p in _DOC_PATHS}

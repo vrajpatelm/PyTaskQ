@@ -1,5 +1,9 @@
 # Upgrading
 
+## From 0.7.0 to the next release
+
+- **With `ENVIRONMENT=production`, `/openapi.json` answers 404**, like `/docs` and `/redoc`. If you generate API clients from the live schema, generate them from a development server instead, or leave `ENVIRONMENT` unset there.
+
 ## From 0.6.1 to 0.7.0
 
 0.7.0 fixes everything four break tests of 0.6.x found: most importantly, one job that crashes its worker can no longer take down every worker in turn, temporary Redis refusals no longer run jobs twice, and one backed-up queue no longer freezes every other queue's scheduled jobs. Waiting jobs keep working; nothing needs converting. Upgrade the dashboard and every worker together.

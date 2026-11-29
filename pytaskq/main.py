@@ -143,6 +143,8 @@ app = FastAPI(
     title="PyTaskQ",
     description="Distributed async task queue API",
     version=__version__,
+    # Production describes the API to nobody: no docs pages and no schema behind them.
+    openapi_url=None if settings.ENVIRONMENT == "production" else "/openapi.json",
     docs_url=None if settings.ENVIRONMENT == "production" else "/docs",
     redoc_url=None if settings.ENVIRONMENT == "production" else "/redoc",
     lifespan=lifespan,
