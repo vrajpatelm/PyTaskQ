@@ -40,6 +40,7 @@ pytaskq.app — the PyTaskQ SDK
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import hmac
 import inspect
@@ -67,13 +68,20 @@ _DELAY_OPTIONS = ("priority", "queue", "on_success_url", "idempotency_key", "cou
 
 
 def _redis():
-    """
-    The async client for the running event loop. Looked up at call time so tests (and apps) can
-    swap it. A connection pool belongs to the event loop that opened its connections, so another
-    loop (asyncio.run() per call, a thread, a forked process) gets a client of its own.
-    """
+    """The shared client if the running event loop may use it, else None. Tests replace this."""
     from pytaskq.core import redis_client
     return redis_client.for_this_loop()
+
+
+async def _call(work: Callable[[Any], Any]) -> Any:
+    """
+    Run `work(client)`: directly in the loop that owns the shared client, otherwise on the bridge
+    loop (one client per process, with the caller's context), so no event loop creates a client.
+    """
+    client = _redis()
+    if client is not None:
+        return await work(client)
+    return await _bridge.run_async(work)
 
 
 def _describe_params(func: Callable) -> list[dict]:
@@ -330,8 +338,8 @@ class PyTaskQ:
                                   countdown: float = 0, on_success_url: Optional[str] = None,
                                   task_id: Optional[str] = None, idempotency_key: Optional[str] = None) -> dict:
                 payload = _payload(args, kwargs, priority, queue, on_success_url, task_id)
-                result = await queueing.enqueue(_redis(), payload, delay_seconds=countdown,
-                                                idempotency_key=idempotency_key)
+                result = await _call(lambda r: queueing.enqueue(r, payload, delay_seconds=countdown,
+                                                                  idempotency_key=idempotency_key))
                 return cast(dict, result)                # None only for a cron lock
 
             async def delay(*args, **kwargs) -> dict:
@@ -387,12 +395,12 @@ class PyTaskQ:
 
     async def publish(self) -> None:
         """Advertise this app's tasks so the dashboard and API can see them."""
-        await queueing.publish_registry(_redis(), self.specs())
+        await _call(lambda r: queueing.publish_registry(r, self.specs()))
 
     # ── results ──────────────────────────────────────────────────────────────
     async def status(self, task_id: str) -> Optional[dict]:
         """Current status hash of a task (None if unknown or expired)."""
-        meta = await _redis().hgetall(queueing.task_key(task_id))
+        meta = await _call(lambda r: r.hgetall(queueing.task_key(task_id)))
         return queueing.public_view(meta) if meta else None
 
     async def wait(self, task_id: str, timeout: float = 30, poll_interval: float = 0.25) -> dict:
@@ -402,10 +410,10 @@ class PyTaskQ:
         `poll_interval`), so a quick job's result comes back quickly without a
         long wait hammering Redis.
         """
-        inside = context.current_task_id()
-        if inside is not None and inside not in _warned_waits:
-            _warned_waits.add(inside)
-            logger.warning(f"Job {inside} is waiting for job {task_id} from inside a job. That holds a worker slot "
+        job = context._current.get()
+        if job is not None and not job.warned_wait:
+            job.warned_wait = True                 # once per job; the flag goes away with the job
+            logger.warning(f"Job {job.task_id} is waiting for job {task_id} from inside a job. That holds a worker slot "
                            f"while the other job needs one: when every slot holds a waiting job, nothing moves "
                            f"(they time out, or wait forever). Use a workflow (chain/group) to run jobs one after "
                            f"another, or put the waited-for job on a queue served by other workers.")
@@ -436,7 +444,7 @@ class PyTaskQ:
 
         Both strings are truthy, so `if await app.cancel(id):` keeps working.
         """
-        ok, what = await queueing.cancel(_redis(), task_id)
+        ok, what = await _call(lambda r: queueing.cancel(r, task_id))
         if not ok:
             return False
         return "stopping" if str(what).lower() in ("stopping", "processing", "running") else "cancelled"
@@ -457,13 +465,13 @@ class PyTaskQ:
         from pytaskq import workflows
         plan = workflows.plan_of(flow)
         workflows.remember_queues(self.TASKS)
-        return await workflows.start(_redis(), plan, name=name, on_failure=on_failure, registry=self.TASKS,
-                                     workflow_id=workflow_id, idempotency_key=idempotency_key)
+        return await _call(lambda r: workflows.start(r, plan, name=name, on_failure=on_failure, registry=self.TASKS,
+                                                     workflow_id=workflow_id, idempotency_key=idempotency_key))
 
     async def workflow_status(self, workflow_id: str) -> Optional[dict]:
         """The workflow and each step's state (None if unknown)."""
         from pytaskq import workflows
-        return await workflows.status(_redis(), workflow_id)
+        return await _call(lambda r: workflows.status(r, workflow_id))
 
     async def wait_workflow(self, workflow_id: str, timeout: float = 60, poll_interval: float = 0.5) -> dict:
         """Wait until the workflow finishes (Succeeded, PartlySucceeded, Failed or Cancelled)."""
@@ -471,7 +479,7 @@ class PyTaskQ:
         deadline = time.monotonic() + timeout
         delay = 0.05
         while True:
-            info = await workflows.status(_redis(), workflow_id)
+            info = await _call(lambda r: workflows.status(r, workflow_id))
             if info is None:
                 raise LookupError(f"No workflow with id {workflow_id!r}")
             if info["status"] in workflows.FINAL:
@@ -487,7 +495,7 @@ class PyTaskQ:
         stopped, later stages never start. False if it had already finished.
         """
         from pytaskq import workflows
-        before = await workflows.cancel(_redis(), workflow_id)
+        before = await _call(lambda r: workflows.cancel(r, workflow_id))
         return before in (workflows.RUNNING, workflows.FAILED)
 
     async def retry_workflow(self, workflow_id: str) -> int:
@@ -497,18 +505,18 @@ class PyTaskQ:
         """
         from pytaskq import workflows
         workflows.remember_queues(self.TASKS)
-        return await workflows.retry_failed(_redis(), workflow_id)
+        return await _call(lambda r: workflows.retry_failed(r, workflow_id))
 
     async def pause_queue(self, queue: str) -> bool:
         """
         Stop workers from starting new jobs from `queue`, at once.
         Running jobs finish; new jobs still queue up. False if it was already paused.
         """
-        return await queueing.pause_queue(_redis(), queue)
+        return await _call(lambda r: queueing.pause_queue(r, queue))
 
     async def resume_queue(self, queue: str) -> bool:
         """Let workers take jobs from `queue` again. False if it wasn't paused."""
-        return await queueing.resume_queue(_redis(), queue)
+        return await _call(lambda r: queueing.resume_queue(r, queue))
 
     def __repr__(self) -> str:
         return f"<PyTaskQ {self.name!r} tasks={sorted(self.TASKS)}>"
@@ -568,24 +576,41 @@ class _SyncBridge:
                 self._thread.start()
             return self._loop
 
-    def run(self, coro_factory):
+    def submit(self, coro_factory) -> "concurrent.futures.Future":
+        """
+        Run `coro_factory(client)` on the bridge loop. It starts in the caller's context
+        (call_soon_threadsafe copies it), so contextvars such as the current trace span carry over.
+        """
         loop = self._ensure()
-        if threading.current_thread() is self._thread:
-            raise RuntimeError("delay_sync() can't be called from inside PyTaskQ's own event loop")
 
         async def go():
-            from pytaskq.core import redis_client
-            key = (redis_client.make_client, settings.REDIS_URL, settings.REDIS_SENTINELS, settings.REDIS_HOST,
-                   settings.REDIS_PORT, settings.REDIS_DB, settings.REDIS_PASSWORD)
-            client = self._clients.get(key)
-            if client is None:
-                client = self._clients[key] = redis_client.make_client()
-            return await coro_factory(client)
-        return asyncio.run_coroutine_threadsafe(go(), loop).result()
+            return await coro_factory(self._client_here())
+        return asyncio.run_coroutine_threadsafe(go(), loop)
+
+    def run(self, coro_factory):
+        """Run `coro_factory(client)` on the bridge loop and wait for it (sync callers)."""
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("delay_sync() can't be called from inside PyTaskQ's own event loop")
+        return self.submit(coro_factory).result()
+
+    async def run_async(self, coro_factory):
+        """Run `coro_factory(client)` on the bridge loop and await it (another event loop)."""
+        if threading.current_thread() is self._thread:
+            return await coro_factory(self._client_here())
+        return await asyncio.wrap_future(self.submit(coro_factory))
+
+    def _client_here(self):
+        """The bridge loop's client (one per settings, kept open). Call only on the bridge loop."""
+        from pytaskq.core import redis_client
+        key = (redis_client.make_client, settings.REDIS_URL, settings.REDIS_SENTINELS, settings.REDIS_HOST,
+               settings.REDIS_PORT, settings.REDIS_DB, settings.REDIS_PASSWORD)
+        client = self._clients.get(key)
+        if client is None:
+            client = self._clients[key] = redis_client.make_client()
+        return client
 
 
 _bridge = _SyncBridge()
-_warned_waits: set = set()          # jobs that already got the "waiting inside a job" warning
 
 
 def _run_sync(coro_factory):

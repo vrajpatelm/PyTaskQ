@@ -22,6 +22,29 @@ local function pytaskq_rebuild(hash, payload, now)
 end
 """
 
+# Whether an attempt may record its job's outcome. Every outcome script decides it here, the same way:
+#   'mine'   it still holds the job (its entry was in its processing list, now removed) and the fence agrees
+#   'repeat' this attempt already recorded the outcome: a re-sent call after a lost reply (by attempt id)
+#   'lost'   Redis lost everything about the job (no record, no fence): no other attempt can exist
+#   'stale'  the job was taken away (recovered, dead-lettered, handed over): change nothing
+# attempt: this attempt's id ("" from callers older than attempt ids: `strict` = "1" then means a re-send).
+OWNER_LUA = """
+local function pytaskq_owner(list, payload, hash, fence, token, attempt, strict)
+    if redis.call('LREM', list, 1, payload) == 1 then
+        local current = redis.call('GET', fence)
+        if current and current ~= token then return 'stale' end
+        return 'mine'
+    end
+    if attempt ~= '' then
+        if redis.call('HGET', hash, 'outcome_of') == attempt then return 'repeat' end
+    elseif strict == '1' then
+        return 'repeat'
+    end
+    if redis.call('EXISTS', hash) == 0 and redis.call('EXISTS', fence) == 0 then return 'lost' end
+    return 'stale'
+end
+"""
+
 # Unused; kept for importers. KEYS: fence, task hash
 FENCE_SCRIPT = """
 local current = redis.call('get', KEYS[1])
@@ -141,23 +164,23 @@ return 0
 # KEYS: processing list, fence, task hash, worker hash, completed counter, finished-jobs set
 #       [, the job's cancel request: deleted]
 # ARGV: payload, my fence token, strict (1 = a retry after a lost reply), task id, result,
-#       finished_at, duration_ms, result_dropped, result TTL, jobs kept, task-key prefix
-# Returns 1 saved, 0 stale attempt (a newer one owns the job), -1 nothing to do (already done);
+#       finished_at, duration_ms, result_dropped, result TTL, jobs kept, task-key prefix [, attempt id]
+# Returns 1 saved, 0 stale attempt (it no longer holds the job), -1 already saved by this attempt;
 # a PYTASKQ_WRONGTYPE error (nothing written) when a key holds another type.
-COMPLETE_SCRIPT = queueing.KEEP_LUA + queueing.TYPE_LUA + REBUILD_LUA + """
+COMPLETE_SCRIPT = queueing.KEEP_LUA + queueing.TYPE_LUA + REBUILD_LUA + OWNER_LUA + """
 local bad = pytaskq_need(KEYS[1], 'list') or pytaskq_need(KEYS[3], 'hash') or pytaskq_need(KEYS[6], 'zset')
 if bad then return bad end
-local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
--- Already done by this call: a re-send after a lost reply.
-if removed == 0 and (ARGV[3] == '1' or redis.call('HGET', KEYS[3], 'status') == 'Success') then return -1 end
-local current = redis.call('GET', KEYS[2])
-if current and current ~= ARGV[2] then
+local attempt = ARGV[12] or ''
+local owner = pytaskq_owner(KEYS[1], ARGV[1], KEYS[3], KEYS[2], ARGV[2], attempt, ARGV[3])
+if owner == 'repeat' then return -1 end
+if owner == 'stale' then
     redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
     return 0
 end
 pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[6])
 redis.call('HSET', KEYS[3], 'task_id', ARGV[4], 'status', 'Success', 'result', ARGV[5],
            'finished_at', ARGV[6], 'duration_ms', ARGV[7], 'error', '')
+if attempt ~= '' then redis.call('HSET', KEYS[3], 'outcome_of', attempt) end
 if ARGV[8] ~= '' then
     redis.call('HSET', KEYS[3], 'result_dropped', ARGV[8])
 else
@@ -177,22 +200,21 @@ return 1
 #       [, the job's cancel request: deleted on dead-letter, kept for a retry (which must not run)]
 # ARGV: payload, my fence token, strict, "dead" | "retry", dlq entry or retry payload, retry due time,
 #       hash TTL ("" = keep until finished), dead-letter limit, task id, now, jobs kept, task-key prefix,
-#       then task hash fields (name, value, …)
-# Returns 1 recorded, 2 recorded and old dead letters trimmed, 0 stale attempt, -1 already done;
-# a PYTASKQ_WRONGTYPE error (nothing written) when a key holds another type.
-FAIL_SCRIPT = queueing.KEEP_LUA + queueing.TYPE_LUA + REBUILD_LUA + """
+#       then task hash fields (name, value, …; with "outcome_of", this attempt's id)
+# Returns 1 recorded, 2 recorded and old dead letters trimmed, 0 stale attempt (it no longer holds the job),
+# -1 already recorded by this attempt; a PYTASKQ_WRONGTYPE error (nothing written) when a key holds another type.
+FAIL_SCRIPT = queueing.KEEP_LUA + queueing.TYPE_LUA + REBUILD_LUA + OWNER_LUA + """
 local unpack = unpack or table.unpack
 local bad = pytaskq_need(KEYS[1], 'list') or pytaskq_need(KEYS[3], 'hash')
     or pytaskq_need(KEYS[4], ARGV[4] == 'dead' and 'list' or 'zset') or pytaskq_need(KEYS[7], 'zset')
 if bad then return bad end
-local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
-if removed == 0 then
-    -- Already recorded by this call (a re-send after a lost reply): no second dead letter or retry.
-    local st = redis.call('HGET', KEYS[3], 'status')
-    if ARGV[3] == '1' or st == 'RetryScheduled' or st == 'DeadLetter' then return -1 end
+local attempt = ''
+for i = 13, #ARGV - 1, 2 do
+    if ARGV[i] == 'outcome_of' then attempt = ARGV[i + 1] end
 end
-local current = redis.call('GET', KEYS[2])
-if current and current ~= ARGV[2] then
+local owner = pytaskq_owner(KEYS[1], ARGV[1], KEYS[3], KEYS[2], ARGV[2], attempt, ARGV[3])
+if owner == 'repeat' then return -1 end
+if owner == 'stale' then
     redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
     return 0
 end
@@ -246,6 +268,8 @@ local status = redis.call('HGET', KEYS[4], 'status')
 if status == 'Success' or status == 'DeadLetter' or status == 'Cancelled' or status == 'Failed' then
     return 2
 end
+-- The job is taken away from its attempt here, whatever happens to it next: a new fence first.
+redis.call('SET', KEYS[2], ARGV[4], 'EX', 86400)
 if limit > 0 and status == 'Processing' then
     local n = redis.call('HINCRBY', KEYS[4], 'recoveries', 1)
     if n >= limit then
@@ -263,7 +287,6 @@ if limit > 0 and status == 'Processing' then
         return 3
     end
 end
-redis.call('SET', KEYS[2], ARGV[4], 'EX', 86400)
 if ARGV[6] == 'front' then
     redis.call('RPUSH', KEYS[3], ARGV[2])
 else
@@ -294,18 +317,20 @@ return 1
 
 # A cancelled job stopped while running. KEYS: processing list, fence, task hash, finished set, cancel request
 # ARGV: payload as listed, fence token, retrying after a lost reply, task id, now, ttl, keep limit, task key
-# prefix, note, duration (ms)
-# Returns 1 recorded, 0 stale attempt, -1 already done; a PYTASKQ_WRONGTYPE error (nothing written).
-CANCELLED_RUN_SCRIPT = queueing.KEEP_LUA + queueing.TYPE_LUA + """
+# prefix, note, duration (ms) [, attempt id]
+# Returns 1 recorded, 0 stale attempt (it no longer holds the job), -1 already recorded by this attempt;
+# a PYTASKQ_WRONGTYPE error (nothing written).
+CANCELLED_RUN_SCRIPT = queueing.KEEP_LUA + queueing.TYPE_LUA + OWNER_LUA + """
 local bad = pytaskq_need(KEYS[1], 'list') or pytaskq_need(KEYS[3], 'hash') or pytaskq_need(KEYS[4], 'zset')
 if bad then return bad end
-local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
-if removed == 0 and (ARGV[3] == '1' or redis.call('HGET', KEYS[3], 'status') == 'Cancelled') then return -1 end
-local current = redis.call('GET', KEYS[2])
-if current and current ~= ARGV[2] then return 0 end
+local attempt = ARGV[11] or ''
+local owner = pytaskq_owner(KEYS[1], ARGV[1], KEYS[3], KEYS[2], ARGV[2], attempt, ARGV[3])
+if owner == 'repeat' then return -1 end
+if owner == 'stale' then return 0 end
 local by = redis.call('GET', KEYS[5])
 redis.call('HSET', KEYS[3], 'status', 'Cancelled', 'finished_at', ARGV[5], 'note', ARGV[9], 'error', '',
            'duration_ms', ARGV[10])
+if attempt ~= '' then redis.call('HSET', KEYS[3], 'outcome_of', attempt) end
 if by then redis.call('HSET', KEYS[3], 'cancelled_by', by) end
 redis.call('EXPIRE', KEYS[3], tonumber(ARGV[6]))
 pytaskq_keep(KEYS[4], ARGV[4], ARGV[5], tonumber(ARGV[7]), ARGV[8])
@@ -538,25 +563,27 @@ redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
 return 1
 """
 
-# "This worker is alive" (works when Redis is full).
+# "This worker is alive" (works when Redis is full). The name's owner is the boot_id in the worker hash.
+# A process's first beat claims the name, taking it over only from the previous owner its startup check
+# judged gone; every later beat requires it to still be the owner. Claim and check are one safe step.
 # KEYS: active_workers, worker hash, workers set, queue-name set
-# ARGV: worker id, alive until, hash TTL, number of queue names, queue names…, hash fields… (with boot_id)
-# Returns 1, or 0 when the name now belongs to another process (a different boot_id): nothing written.
+# ARGV: worker id, alive until, hash TTL, claim ("" = a normal beat; else "from:" .. the previous owner's
+#       boot_id, which may be empty), number of queue names, queue names…, hash fields… (with boot_id)
+# Returns 1, or 0 when the name belongs to another process: nothing written.
 HEARTBEAT_SCRIPT = OOM_PROBE + """
 local unpack = unpack or table.unpack
--- Another live process took this name (after this one was paused past its heartbeat): stop.
-local nq0 = tonumber(ARGV[4])
-for i = 5 + nq0, #ARGV - 1, 2 do
+local nq = tonumber(ARGV[5])
+local previous = string.sub(ARGV[4], 1, 5) == 'from:' and string.sub(ARGV[4], 6) or nil
+for i = 6 + nq, #ARGV - 1, 2 do
     if ARGV[i] == 'boot_id' then
         local owner = redis.call('HGET', KEYS[2], 'boot_id')
-        if owner and owner ~= '' and owner ~= ARGV[i + 1] then return 0 end
+        if owner and owner ~= '' and owner ~= ARGV[i + 1] and owner ~= previous then return 0 end
     end
 end
 redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
 redis.call('SADD', KEYS[3], ARGV[1])
-local nq = tonumber(ARGV[4])
-if nq > 0 then redis.call('SADD', KEYS[4], unpack(ARGV, 5, 4 + nq)) end
-if #ARGV > 4 + nq then redis.call('HSET', KEYS[2], unpack(ARGV, 5 + nq)) end
+if nq > 0 then redis.call('SADD', KEYS[4], unpack(ARGV, 6, 5 + nq)) end
+if #ARGV > 5 + nq then redis.call('HSET', KEYS[2], unpack(ARGV, 6 + nq)) end
 redis.call('EXPIRE', KEYS[2], tonumber(ARGV[3]))
 return 1
 """

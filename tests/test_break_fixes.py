@@ -850,7 +850,8 @@ async def test_b19_promotion_works_in_batches_with_one_log_line(env, caplog):
             pipe.zadd("delayed_tasks", {json.dumps({"task_id": f"p{i}", "task_name": "x"}): due})
         await pipe.execute()
     caplog.set_level(logging.INFO, logger="worker")
-    with patch.object(settings, "QUEUE_CAPACITY", 0):
+    # One pass moves all of them: a large time budget, so a slow machine doesn't end the pass early.
+    with patch.object(settings, "QUEUE_CAPACITY", 0), patch.object(worker, "PROMOTE_BUDGET", 60):
         assert await worker._promote_due_tasks() == 1200
     assert await r.llen("queue:default") == 1200
     lines = [m for m in caplog.messages if "[Scheduler]" in m]

@@ -35,37 +35,12 @@ async def r():
 
 @pytest_asyncio.fixture(autouse=True)
 async def reset_worker_globals():
-    """
-    Reset module-level mutable state in worker.py before every test.
-
-    WHY THIS IS NEEDED:
-        worker.py uses module-level variables for:
-          - shutdown_event  (asyncio.Event — persists across tests if not reset)
-          - active_tasks    (set — tasks from one test bleed into the next)
-          - TASKS           (dict — task registrations must not cross-pollinate)
-
-        Without this, test order affects results — the classic 'it passes
-        alone but fails in suite' problem.
-    """
+    """Start every test with a clean worker: the same reset the worker does when it starts."""
     import asyncio
     import pytaskq.worker as worker
     from pytaskq.core import pressure
-    # Fresh events per test: an asyncio.Event belongs to the event loop that first waited on it.
-    worker.shutdown_event = asyncio.Event()
-    worker._hard_stop = asyncio.Event()
-    worker._pause_changed = asyncio.Event()
-    worker._paused = set()
-    worker.active_tasks.clear()
-    worker._held.clear()
-    worker._suspects = set()
-    worker._name_lost = False
-    worker._skip_grace = asyncio.Event()
-    worker._abandoned_async.clear()
-    worker._finishing.clear()
-    worker._promote_from = 0
-    # "Say it once a minute" timers: a message logged by an earlier test mustn't hide the next one.
-    worker._held_back_logged = worker._bad_lists_logged = worker._leader_error_at = float("-inf")
-    worker._overlap_warned.clear()
+    worker.reset_run_state()
+    worker.shutdown_event = asyncio.Event()    # owned by the caller (signals), so not part of a run's state
     pressure._pending.clear()
     yield
     pressure._pending.clear()

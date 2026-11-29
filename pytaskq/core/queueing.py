@@ -757,7 +757,7 @@ def _reject_constant(name):
 
 def public_view(meta: dict) -> dict:
     """Task hash minus internal fields, with JSON fields decoded for clients."""
-    out = {k: v for k, v in meta.items() if k not in ("payload", "enqueue_nonce", "wf_result")}
+    out = {k: v for k, v in meta.items() if k not in ("payload", "enqueue_nonce", "wf_result", "outcome_of")}
     if "args" not in out and meta.get("payload"):
         # The arguments are stored inside the payload (very old records have their own fields).
         try:

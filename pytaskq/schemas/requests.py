@@ -1,5 +1,6 @@
+import uuid
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 
 class Taskloader(BaseModel):
@@ -11,6 +12,14 @@ class Taskloader(BaseModel):
     """
     task_id: str = Field(min_length=1, max_length=200)
     task_name: str = Field(min_length=1, max_length=200)
+    # This attempt's id: a job read from Redis is a new attempt. Outcome scripts store it, so a re-sent
+    # script recognises its own outcome (never part of the stored job).
+    _attempt: str = PrivateAttr(default_factory=lambda: uuid.uuid4().hex)
+
+    @property
+    def attempt(self) -> str:
+        return self._attempt
+
     args: List[Any] = Field(default_factory=list)
     kwargs: Dict[str, Any] = Field(default_factory=dict)
     retry_count: int = Field(0, ge=0)

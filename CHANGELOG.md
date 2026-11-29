@@ -2,6 +2,21 @@
 
 All notable changes to PyTaskQ. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Fixed
+- A job dead-lettered after `MAX_RECOVERIES` could still be overwritten to Success or Cancelled by the worker that only looked dead. Whether an attempt may record an outcome is now decided one way for success, failure and cancel: it must still hold the job (its entry in its own processing list), and a re-sent script is recognised by the attempt's id (`outcome_of`) instead of by the job's status.
+- An `async def` task that ignored a cancel and kept running gave up its `max_concurrency` place, so a second copy could start. Code still running after a timeout or cancel now keeps its place and holds back its retry, whether it's an IO thread or an async task.
+- Raising a subclass of `Unrecoverable` that can't be rebuilt from its arguments, in a `type="cpu"` task, used all its retries. "Retrying can't help" is now decided by one function (`pytaskq.context.is_permanent`) on every path, and `Unrecoverable` keeps it when rebuilt.
+- A workflow whose `workflow_id` made a step's id invalid (too long, control characters) was left Running with nothing queued, sometimes only when stage 10 started. Every step's job is now built, and so checked, before anything is written.
+- Calling the SDK from many short-lived event loops (`asyncio.run(task.delay())` per call) kept a Redis client and connection open per loop, until the process ran out of file descriptors. Every loop other than the worker's or the API's now uses one bridge loop with one client per process.
+- A named worker restarting while Redis was full stopped itself at once ("another worker took the name"), because claiming its name needed a write Redis refuses when full. The first heartbeat now claims the name (from the previous owner the startup check judged gone), in the same script that checks it, which works when Redis is full.
+- With `LOOP_BLOCK_GIVE_UP` set, a paused process (VM pause, SIGSTOP, laptop sleep) stopped its worker on resume, and a slow heartbeat was reported as a frozen worker. Only time the heartbeat thread itself was running counts toward a blocked event loop now.
+- `app.wait()` called from inside jobs kept one entry per job forever. The "warned once" flag now lives on the job.
+
+### Changed
+- The worker's per-run state is reset by one function, `worker.reset_run_state()`, used by the worker and the tests; a test fails if new state isn't reset.
+
 ## 0.7.0 — 2026-11-28
 
 Fixes everything break tests #6 to #9 found (G, H, J and K findings), plus a `rate_limit` bug a 20-minute chaos soak test found. Read [UPGRADING.md](docs/UPGRADING.md#from-061-to-070): a few things are stricter.

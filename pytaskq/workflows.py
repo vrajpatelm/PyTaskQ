@@ -304,6 +304,9 @@ async def start(r, plan: list[list[dict]], *, name: Optional[str] = None, on_fai
             _check_step(spec, takes_previous=i > 0 and not spec.get("immutable"), registry=registry)
             _resolve(spec, defaults.get(spec["task"]))
     wf_id = workflow_id or f"wf-{uuid.uuid4().hex[:16]}"
+    for s, stage in enumerate(plan):          # every step's job, built now: whatever a job is checked for
+        for i in range(len(stage)):           # (its id, queue, arguments…) fails here, before anything is written
+            step_payload(wf_id, plan, s, i)
     if idempotency_key:
         key = rkey(f"idem:wf:{idempotency_key}")
         if not await r.set(key, wf_id, nx=True, ex=int(settings.IDEMPOTENCY_TTL)):

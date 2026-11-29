@@ -15,7 +15,6 @@ which server is the primary and follows it through failovers (docs/REDIS.md).
 
 import os
 import socket
-import weakref
 from typing import Any, Optional
 
 from redis import asyncio as redis
@@ -175,7 +174,6 @@ def pool_stats(client=None) -> dict:
 r: Any = make_client()
 _default = r
 _home: Optional[tuple] = None            # (pid, loop) that owns `r`'s connections
-_others: "weakref.WeakKeyDictionary[Any, tuple]" = weakref.WeakKeyDictionary()
 
 
 def claim(loop=None) -> None:
@@ -185,11 +183,11 @@ def claim(loop=None) -> None:
     _home = (os.getpid(), loop or asyncio.get_running_loop())
 
 
-def for_this_loop() -> Any:
+def for_this_loop() -> Optional[Any]:
     """
-    `r` in the event loop that owns it; a separate client (cached) in any other loop or
-    process, since a pool's connections can't move between loops. A replaced `r` (tests, an app
-    that set its own) is always used as is.
+    `r` in the event loop that owns it, or None in any other loop or process: a pool's connections
+    can't move between loops, so the SDK runs that work on its bridge loop (one client per process).
+    A replaced `r` (tests, an app that set its own) is always used as is.
     """
     global _home
     if r is not _default:
@@ -204,8 +202,4 @@ def for_this_loop() -> Any:
         _home = me
     if _home[0] == me[0] and _home[1] is loop:
         return r
-    found = _others.get(loop)
-    if found is None or found[0] != me[0]:
-        found = (me[0], make_client())
-        _others[loop] = found
-    return found[1]
+    return None

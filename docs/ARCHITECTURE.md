@@ -124,13 +124,15 @@ stateDiagram-v2
 - **A worker without the task.** If two apps share a queue, a worker can take a job whose task it doesn't have. It hands the job back (through the delayed set) for a worker that has it, for up to 10 minutes, without counting a retry.
 - **Task registry.** Each worker advertises its tasks every minute, so the dashboard can build its *Run a task* forms and the API can reject unknown task names. Workers running different apps are all listed, and a task drops out about 5 minutes after nothing advertises it.
 
-## Fencing: why a job's result can't be overwritten by a stale attempt
+## Ownership: why a stale attempt can't change a job
 
-Sometimes two attempts at the same job exist at once: a worker hangs and its job is recovered elsewhere, or an attempt times out but the code keeps running in its thread. Each job has a **fence token**. Whenever a job is taken away from an attempt (recovered from a dead worker, or timed out), the token goes up, and the new attempt carries the new token.
+Sometimes two attempts at the same job exist at once: a worker hangs and its job is recovered elsewhere or dead-lettered, or an attempt times out but its code keeps running. One rule, in one Lua helper (`OWNER_LUA`) shared by the success, failure and cancel scripts, decides whether an attempt may record an outcome:
 
-- Saving a result only works with the current token (checked inside a Lua script), so a late result from an old attempt is dropped.
-- Recording a failure checks the token too, atomically (`WATCH`). An old attempt that fails can't schedule a second copy of the job or dead-letter it.
-- A timeout only raises the token if the attempt still owns the job.
+- **It still holds the job**: its entry is in its own `processing_queue`. Taking a job away (recovery, dead-lettering after `MAX_RECOVERIES`, handing it over) removes that entry, so an attempt that lost its job changes nothing, whatever path took it.
+- **Or it already recorded this outcome**: a re-sent script after a lost reply. Each attempt has an id, stored on the record as `outcome_of`, so a repeat is recognised by identity, not guessed from the status.
+- **Or Redis lost everything about the job** (no record, no fence): no other attempt can exist, so the record is rebuilt.
+
+Each job also has a **fence token** that goes up whenever the job is taken away from an attempt (in the same script, before anything else) or an attempt times out. Starting a job and writing progress check it, so a stale attempt doesn't start or report progress either.
 
 ## The API
 

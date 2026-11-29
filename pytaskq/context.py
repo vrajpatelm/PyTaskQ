@@ -38,8 +38,9 @@ class Job:
     report: Callable[[str, Optional[float], Optional[str]], None]
     cancel: threading.Event = field(default_factory=threading.Event)
     stop: Optional[Callable[[], object]] = None      # set by the worker while the job runs
-    left_running: Optional[object] = None            # an IO thread still running after a timeout/cancel
+    left_running: Optional[object] = None            # code still running after a timeout or cancel
     finished: bool = False                           # the job is over: later progress() calls are ignored
+    warned_wait: bool = False                        # it got the "waiting for a job from inside a job" warning
 
 
 _current: contextvars.ContextVar[Optional[Job]] = contextvars.ContextVar("pytaskq_job", default=None)
@@ -96,6 +97,13 @@ class Unrecoverable(Exception):
     Raise this from a task when retrying can't help (bad input, a record that no longer exists):
     the job goes to dead letters at once, without using its retries.
     """
+
+    permanent = True        # kept when the exception is rebuilt from another process
+
+
+def is_permanent(exc: BaseException) -> bool:
+    """Whether retrying a job that raised `exc` can't help. The one test every path uses."""
+    return isinstance(exc, Unrecoverable) or bool(getattr(exc, "permanent", False))
 
 
 def cancelled() -> bool:

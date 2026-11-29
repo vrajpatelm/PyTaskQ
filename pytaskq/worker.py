@@ -849,6 +849,9 @@ class _Heartbeat(threading.Thread):
         self._last_stall_warning = float("-inf")
         self.gave_up = False
         self.blocked_for = 0.0
+        self.claiming = True              # the first beat takes the name over from `_claim_from`
+        self.loop_blocked = 0.0           # seconds the event loop hasn't ticked while this thread was running
+        self._seen_tick: Optional[float] = None
 
     def _redis(self):
         if self._client is None:
@@ -859,16 +862,17 @@ class _Heartbeat(threading.Thread):
         c = self._redis()
         clock.update(c.time())
         now = clock.now()
-        self.blocked_for = max(0.0, time.monotonic() - _loop_tick)
+        self.blocked_for = self.loop_blocked
         info = {**_worker_info(), **_health(), "last_seen": now, "started_at": _started_at or now,
                 "loop_blocked_seconds": round(self.blocked_for) if self.blocked_for >= LOOP_BLOCKED_WARN else 0}
         fields = [str(x) for kv in info.items() for x in kv]
         mine = c.eval(HEARTBEAT_SCRIPT, 4, rkey("active_workers"), rkey(f"worker:{WORKER_ID}"), WORKERS_KEY,
-                      queueing.QUEUES_KEY, WORKER_ID, repr(now + HEARTBEAT_TTL), HEARTBEAT_TTL * 4, len(QUEUES),
-                      *QUEUES, *fields)
+                      queueing.QUEUES_KEY, WORKER_ID, repr(now + HEARTBEAT_TTL), HEARTBEAT_TTL * 4,
+                      f"from:{_claim_from or ''}" if self.claiming else "", len(QUEUES), *QUEUES, *fields)
         if not int(mine):
             self.name_taken()
             return
+        self.claiming = False
         _renew_leases(c, now)
 
     def name_taken(self) -> None:
@@ -921,18 +925,26 @@ class _Heartbeat(threading.Thread):
         )
         self._last_warning = time.monotonic()
 
-    def _watchdog(self) -> None:
-        global EXIT_CODE
-        blocked = time.monotonic() - _loop_tick
+    def observe(self, waited: float, worked: float = 0.0) -> None:
+        """
+        One look at the process: this thread slept `waited` seconds (asked for 1) after `worked`
+        seconds of its own work. Only time this thread was running counts toward a blocked event loop;
+        a longer sleep means the whole process was frozen (GIL held in C code, SIGSTOP, a VM pause).
+        """
+        frozen = waited > max(LOOP_BLOCKED_WARN, 5)
+        if frozen:
+            self.frozen(waited)
+        if _loop_tick != self._seen_tick:
+            self._seen_tick, self.loop_blocked = _loop_tick, 0.0
+        elif not frozen:
+            self.loop_blocked += waited + worked
+        self._watchdog(self.loop_blocked)
+
+    def _watchdog(self, blocked: float) -> None:
         if LOOP_BLOCK_GIVE_UP > 0 and blocked >= LOOP_BLOCK_GIVE_UP and not self.gave_up:
             self.gave_up = True
-            names = ", ".join(f"{name} ({tid})" for tid, name in list(_running_async.items())[:5]) or "unknown"
-            logger.critical(f"[Watchdog] The event loop has been blocked for {blocked:.0f}s (LOOP_BLOCK_GIVE_UP="
-                            f"{LOOP_BLOCK_GIVE_UP:g}). Async tasks running: {names}. Stopping this worker now "
-                            f"(exit code 1): its jobs go to other workers, and a job that keeps doing this is "
-                            f"dead-lettered after MAX_RECOVERIES.")
-            logging.shutdown()
-            os._exit(1)
+            _give_up_blocked(blocked)
+            return
         if blocked < LOOP_BLOCKED_WARN or time.monotonic() - self._last_warning < 30:
             return
         self._last_warning = time.monotonic()
@@ -954,24 +966,27 @@ class _Heartbeat(threading.Thread):
     def run(self) -> None:
         interval = max(1.0, HEARTBEAT_TTL / 3)
         next_beat = time.monotonic() + interval
-        last_wake = time.monotonic()
-        while not self.stop_event.wait(1.0):
-            gap = time.monotonic() - last_wake
-            last_wake = time.monotonic()
-            if gap > max(LOOP_BLOCKED_WARN, 5):
-                self.frozen(gap)
-            self._watchdog()
-            if time.monotonic() < next_beat or not self._redis_watchdog():
-                continue
+        worked = 0.0                       # this thread's own work since its last sleep (a slow beat)
+        while True:
+            asleep = time.monotonic()
+            if self.stop_event.wait(1.0):
+                break
+            awake = time.monotonic()
+            self.observe(awake - asleep, worked)
             try:
-                self.beat()
-                next_beat = time.monotonic() + interval
-            except Exception as e:
-                next_beat = time.monotonic() + min(5.0, interval)
-                if time.monotonic() - self._last_error > 30:
-                    self._last_error = time.monotonic()
-                    logger.warning(f"[Heartbeat] Couldn't send a heartbeat ({redis_health.explain(e)}). "
-                                   f"Retrying every {min(5.0, interval):g}s")
+                if time.monotonic() < next_beat or not self._redis_watchdog():
+                    continue
+                try:
+                    self.beat()
+                    next_beat = time.monotonic() + interval
+                except Exception as e:
+                    next_beat = time.monotonic() + min(5.0, interval)
+                    if time.monotonic() - self._last_error > 30:
+                        self._last_error = time.monotonic()
+                        logger.warning(f"[Heartbeat] Couldn't send a heartbeat ({redis_health.explain(e)}). "
+                                       f"Retrying every {min(5.0, interval):g}s")
+            finally:
+                worked = time.monotonic() - awake
         try:
             if self._client is not None:
                 self._client.close()
@@ -1003,6 +1018,17 @@ def _reopen_connections() -> None:
         pass
 
 
+def _give_up_blocked(blocked: float) -> None:
+    """The event loop stayed blocked for LOOP_BLOCK_GIVE_UP seconds: stop at once (exit code 1)."""
+    names = ", ".join(f"{name} ({tid})" for tid, name in list(_running_async.items())[:5]) or "unknown"
+    logger.critical(f"[Watchdog] The event loop has been blocked for {blocked:.0f}s (LOOP_BLOCK_GIVE_UP="
+                    f"{LOOP_BLOCK_GIVE_UP:g}). Async tasks running: {names}. Stopping this worker now "
+                    f"(exit code 1): its jobs go to other workers, and a job that keeps doing this is "
+                    f"dead-lettered after MAX_RECOVERIES.")
+    logging.shutdown()
+    os._exit(1)
+
+
 def _stop_stalled_worker() -> None:
     global EXIT_CODE
     EXIT_CODE = 1
@@ -1010,6 +1036,7 @@ def _stop_stalled_worker() -> None:
 
 
 _name_lost = False              # another live process took this worker's name: leave its jobs alone
+_claim_from: Optional[str] = None   # the owner of this worker's name that _claim_name judged gone
 _skip_grace = asyncio.Event()   # set by a second stop signal: don't wait for running jobs
 _finishing: set = set()         # ids of jobs whose code is done and whose outcome is being saved
 
@@ -1149,6 +1176,7 @@ async def _record_failure(r, tasks, task_json, task_id, error, max_retries, perm
                   "next_retry_at": finished_at + delay, "payload": entry, "finished_at": finished_at,
                   "error": f"{error}. Retry {tasks.retry_count}/{max_retries} in {delay:.1f}s."}
         target = rkey("delayed_tasks")
+    fields["outcome_of"] = tasks.attempt
     flat = [str(x) for kv in fields.items() for x in kv]
 
     async def save(attempt):
@@ -1163,14 +1191,10 @@ async def _record_failure(r, tasks, task_json, task_id, error, max_retries, perm
 
     outcome = await _with_retries(save, "record a failure", task_id)
     if outcome == -1:
-        # The first try went through, only its reply was lost: report what it recorded.
-        status = await r.hget(queueing.task_key(task_id), "status")
-        if status in (queueing.DEAD_LETTER, "RetryScheduled"):
-            outcome = 1
+        outcome = 1                         # recorded by this attempt; only the reply was lost
     if outcome <= 0:
-        if outcome == 0:
-            logger.warning(f"Task {task_id} attempt failed after the job was handed to another worker; "
-                           f"ignoring it ({error}).")
+        logger.warning(f"Task {task_id}: failure ignored ({error}). This attempt no longer holds the job (it was "
+                       f"handed to another worker or dead-lettered while this one ran).")
         return "Discarded"
     if dead:
         if tasks.workflow:
@@ -1398,8 +1422,8 @@ async def _within_limits(r, tasks, task_json, entry: dict) -> bool:
 
 async def _release_lease(r, task_id: str, ctx: Optional[context.Job] = None) -> None:
     """
-    Give a max_concurrency place back and start the job that waited longest. An IO thread
-    still running after a timeout or cancel keeps its place until it returns.
+    Give a max_concurrency place back and start the job that waited longest. Code still running
+    after a timeout or cancel (`ctx.left_running`) keeps its place until it stops.
     """
     lease = _lease_of.pop(task_id, None)
     if not lease:
@@ -1491,7 +1515,7 @@ async def _record_cancelled(r, tasks, task_json, started_at) -> None:
             _processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id), queueing.FINISHED_KEY,
             cancel_key(task_id),
             task_json, str(tasks.fence_token), "1" if attempt else "0", task_id, repr(finished_at),
-            int(settings.RESULT_TTL), *queueing.keep_args(), note, duration,
+            int(settings.RESULT_TTL), *queueing.keep_args(), note, duration, tasks.attempt,
         ))
     if await _with_retries(save, "record a cancelled job", task_id) != 0:
         logger.info(f"Task {task_id} ({tasks.task_name}) cancelled{' while running' if started_at else ''}.")
@@ -1628,11 +1652,13 @@ def _wrap_executor(executor):
 _abandoned_async: dict = {}    # task id → (name, asyncio task) of async tasks that ignored a cancel
 
 
-async def _stop_async(job: "asyncio.Future", task_id: str, task_name: str, why: str) -> bool:
+async def _stop_async(job: "asyncio.Future", task_id: str, task_name: str, why: str,
+                      ctx: Optional[context.Job] = None) -> bool:
     """
     Cancel an async task and wait up to CANCEL_GRACE for it to stop. A task that catches
     asyncio.CancelledError and carries on is left running in the background (its slot is freed and
     its result ignored), so it can't hold the worker. Returns True if it stopped.
+    Like an IO thread, code left running keeps its max_concurrency place and holds back its retry.
     """
     job.cancel()
     try:
@@ -1643,6 +1669,8 @@ async def _stop_async(job: "asyncio.Future", task_id: str, task_name: str, why: 
         return True
     _abandoned_async[task_id] = (task_name, job)
     job.add_done_callback(lambda _: _abandoned_async.pop(task_id, None))
+    if ctx is not None:
+        ctx.left_running = job
     logger.warning(f"Task {task_id} ({task_name}) ignored being cancelled ({why}) for {CANCEL_GRACE:g}s: it catches "
                    f"asyncio.CancelledError (a bare `except:`, `except BaseException`, or a retry helper) and keeps "
                    f"going. Its slot is freed and whatever it does from now on is ignored. Re-raise CancelledError "
@@ -1664,10 +1692,10 @@ async def _run_async(func, args, kwargs, timeout, task_id, task_name, started, c
             done, _ = await asyncio.wait({job}, timeout=timeout if timeout and timeout > 0 else None)
         except asyncio.CancelledError:
             # Cancelled (by a user, or the worker stopping): make sure the task really stops.
-            await _stop_async(job, task_id, task_name, "a cancel or the worker stopping")
+            await _stop_async(job, task_id, task_name, "a cancel or the worker stopping", ctx)
             raise
         if not done:
-            if await _stop_async(job, task_id, task_name, f"its {timeout:g}s timeout"):
+            if await _stop_async(job, task_id, task_name, f"its {timeout:g}s timeout", ctx):
                 raise TaskTimeoutError(f"Task exceeded {timeout:g}s limit. Execution was cancelled.")
             raise TaskTimeoutError(f"Task exceeded {timeout:g}s limit. It ignored the cancel (it catches "
                                    f"asyncio.CancelledError), so it may still be running; its result is ignored.")
@@ -1857,18 +1885,18 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
                     tasks.fence_token = new_token
                 running = getattr(_jobs.get(task_id), "left_running", None)
                 if running is not None and not running.done():
-                    # The thread can't be stopped: its retry waits until it returns, so two copies of the
-                    # job never run at the same time.
+                    # Its code is still running (an IO thread, or an async task that ignored the cancel):
+                    # the retry waits until it stops, so two copies never run at once.
                     await _mark_still_running(r, task_id, running, timeout)
                     tasks.after_timeout = True
             error = queueing.error_text(e)
             span.set_status(trace.StatusCode.ERROR, error[:1000])
             span.record_exception(e)
-            permanent = isinstance(e, context.Unrecoverable) or bool(getattr(e, "permanent", False))
+            permanent = context.is_permanent(e)
             outcome = await _record_failure(r, tasks, task_json, task_id, error, max_retries, permanent)
             span.set_attribute("task.status", outcome)
             if outcome == "Discarded":
-                span.set_attribute("task.discard_reason", "fence_token_stale")
+                span.set_attribute("task.discard_reason", "no_longer_held")
             return
 
         _finishing.add(task_id)
@@ -1892,18 +1920,17 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
                 rkey(f"worker:{WORKER_ID}"), rkey("stats:completed"), queueing.FINISHED_KEY, cancel_key(task_id),
                 task_json, str(tasks.fence_token), "1" if attempt else "0", task_id, encoded,
                 repr(finished_at), repr(duration_ms), dropped, int(settings.RESULT_TTL), *queueing.keep_args(),
+                tasks.attempt,
             ))
 
         saved = await _with_retries(save, "save a result", task_id)
         if saved == -1:
-            # Our first try went through but its reply was lost: check what it did.
-            meta = await r.hmget(queueing.task_key(task_id), "status", "worker_id")
-            saved = 1 if meta[0] == queueing.SUCCESS and meta[1] == WORKER_ID else 0
-
+            saved = 1                       # saved by this attempt; only the reply was lost
         if saved != 1:
             span.set_attribute("task.status", "Discarded")
-            span.set_attribute("task.discard_reason", "fence_token_stale")
-            logger.warning(f"Task {task_id} discarded (stale fence token).")
+            span.set_attribute("task.discard_reason", "no_longer_held")
+            logger.warning(f"Task {task_id}: result ignored. This attempt no longer holds the job (it was handed "
+                           f"to another worker or dead-lettered while this one ran).")
             return
 
         span.set_attribute("task.status", "Success")
@@ -1993,8 +2020,11 @@ async def _claim_name(r) -> None:
     """
     With a fixed WORKER_NAME, make sure no other live worker uses it. A restart of the same
     worker continues at once; otherwise wait for the old heartbeat to run out, or refuse to start.
+    The owner judged gone is kept in `_claim_from`: the first heartbeat takes the name over from it only.
     """
+    global _claim_from
     previous_boot = _swap_boot_file()
+    _claim_from = await r.hget(rkey(f"worker:{WORKER_ID}"), "boot_id")
     score = await r.zscore(rkey("active_workers"), WORKER_ID)
     if score is None or score < clock.now():
         return
@@ -2015,6 +2045,7 @@ async def _claim_name(r) -> None:
         await asyncio.sleep(2)
         latest = await r.zscore(rkey("active_workers"), WORKER_ID)
         if latest is None or latest < clock.now():
+            _claim_from = await r.hget(rkey(f"worker:{WORKER_ID}"), "boot_id")
             return
         if latest > score + 0.5:
             raise SystemExit(f"Another worker named {WORKER_ID!r} is running (host {info.get('hostname')}, pid {pid}). "
@@ -2164,24 +2195,36 @@ def _cpu_modules() -> tuple:
     return tuple(mods)
 
 
+# Configuration, set once per process: not part of a run's state.
+_PROCESS_STATE = ("TASKS", "QUEUES", "_SCHEDULE", "_pools", "_wrapped", "shutdown_event")
+
+
+def reset_run_state() -> None:
+    """
+    Forget everything a previous run of the worker left in this process. The worker calls it when it
+    starts and the tests before each test, so both start clean. New module-level state that belongs to
+    a run is reset here (a test checks every container is either reset or listed in _PROCESS_STATE).
+    """
+    global _suspects, _name_lost, _skip_grace, _hard_stop, _pause_changed, _paused, _promote_from
+    global _pause_popping_until, _held_back_logged, _bad_lists_logged, _leader_error_at, _claim_from
+    for container in (active_tasks, _running, _running_async, _held, _abandoned_async, _finishing, _rate_go,
+                      _leases, _lease_of, _jobs, _overlap_warned):
+        container.clear()
+    _progress.take()
+    _suspects, _paused = set(), set()
+    _skip_grace, _hard_stop, _pause_changed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    _name_lost, _promote_from, _pause_popping_until, _claim_from = False, 0, 0.0, None
+    _held_back_logged = _bad_lists_logged = _leader_error_at = float("-inf")
+
+
 async def consumer_task():
-    global QUEUES, WORKER_ID, EXIT_CODE, THREADS_LEFT_RUNNING, _started_at, _loop_tick, _pause_changed, _paused
-    global _suspects
+    global QUEUES, WORKER_ID, EXIT_CODE, THREADS_LEFT_RUNNING, _started_at, _loop_tick
     EXIT_CODE = THREADS_LEFT_RUNNING = 0
-    global _name_lost
-    _name_lost = False
-    global _skip_grace
-    _skip_grace = asyncio.Event()
-    _abandoned_async.clear()
-    _finishing.clear()
+    reset_run_state()
     try:
         faulthandler.enable()           # a segfault in task code leaves a Python stack in the log
     except Exception:
         pass
-    _held.clear()
-    _suspects = set()
-    _pause_changed, _paused = asyncio.Event(), set()
-    _hard_stop.clear()
     concurrency = CPU_WORKERS + IO_WORKERS
     global _SCHEDULE
     QUEUES = resolve_queues(QUEUES_OVERRIDE)

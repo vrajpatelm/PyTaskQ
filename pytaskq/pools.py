@@ -74,7 +74,7 @@ def _send_error(conn, exc: BaseException, prefix: str = "") -> None:
             pickle.loads(pickle.dumps(sendable))
         except Exception:
             sendable = None
-    permanent = bool(getattr(exc, "permanent", False))
+    permanent = context.is_permanent(exc)
     try:
         conn.send(("err", sendable, type(exc).__name__, message, tb, permanent))
     except Exception:
