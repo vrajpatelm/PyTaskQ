@@ -2,7 +2,9 @@
 
 All notable changes to PyTaskQ. Versions follow [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.7.1 — 2026-11-29
+
+Fixes what a code review of 0.7.0 found: a worker that only looked dead could still overwrite a dead-lettered job, and a few slow leaks. Turns off the API schema in production. No settings or data change.
 
 ### Fixed
 - A job dead-lettered after `MAX_RECOVERIES` could still be overwritten to Success or Cancelled by the worker that only looked dead. Whether an attempt may record an outcome is now decided one way for success, failure and cancel: it must still hold the job (its entry in its own processing list), and a re-sent script is recognised by the attempt's id (`outcome_of`) instead of by the job's status.

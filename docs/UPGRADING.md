@@ -1,6 +1,8 @@
 # Upgrading
 
-## From 0.7.0 to the next release
+## From 0.7.0 to 0.7.1
+
+A patch release: no settings change and nothing in Redis needs converting. Upgrade the dashboard and every worker together.
 
 - **With `ENVIRONMENT=production`, `/openapi.json` answers 404**, like `/docs` and `/redoc`. If you generate API clients from the live schema, generate them from a development server instead, or leave `ENVIRONMENT` unset there.
 
