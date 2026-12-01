@@ -5,7 +5,7 @@
 #                                COPY tasks.py .
 #                                CMD ["pytaskq", "worker", "--app", "tasks:queue"]
 # The dashboard is plain JS/CSS: build it once, on the build machine's own architecture.
-FROM --platform=$BUILDPLATFORM node:22-slim AS dashboard
+FROM --platform=$BUILDPLATFORM node:25-slim AS dashboard
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
