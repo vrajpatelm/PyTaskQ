@@ -12,11 +12,13 @@ Every function takes the Redis connection explicitly.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 import re
 import time
+import urllib.parse
 import uuid
 from typing import Any, Iterable, Optional
 
@@ -250,8 +252,6 @@ def check_arguments(args: Any, kwargs: Any) -> None:
 
 def check_webhook_url(url: Any) -> str:
     """An on_success_url that can work: http(s), a host, not a private address written out. ValueError otherwise."""
-    import ipaddress
-    import urllib.parse
     if not isinstance(url, str) or not url:
         raise ValueError("on_success_url must be an http(s) URL")
     parsed = urllib.parse.urlparse(url)

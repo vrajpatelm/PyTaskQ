@@ -13,6 +13,7 @@ High availability: with REDIS_SENTINELS set, the client asks Redis Sentinel
 which server is the primary and follows it through failovers (docs/REDIS.md).
 """
 
+import asyncio
 import os
 import socket
 from typing import Any, Optional
@@ -179,7 +180,6 @@ _home: Optional[tuple] = None            # (pid, loop) that owns `r`'s connectio
 def claim(loop=None) -> None:
     """The worker and the API call this at startup: `r` belongs to their event loop."""
     global _home
-    import asyncio
     _home = (os.getpid(), loop or asyncio.get_running_loop())
 
 
@@ -192,7 +192,6 @@ def for_this_loop() -> Optional[Any]:
     global _home
     if r is not _default:
         return r
-    import asyncio
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

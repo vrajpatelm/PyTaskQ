@@ -17,6 +17,7 @@ import importlib
 import logging
 import multiprocessing
 import os
+import pickle
 import signal
 import threading
 import time
@@ -56,7 +57,6 @@ class _RemoteTraceback(Exception):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _send_error(conn, exc: BaseException, prefix: str = "") -> None:
-    import pickle
     try:
         tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     except Exception:
@@ -164,9 +164,9 @@ def _child_job(conn, task_id):
 
 
 def _raise_child_error(msg) -> None:
-    _, exc, type_name, message, tb, *rest = msg
+    _, exc, type_name, message, tb, permanent = msg
     if exc is None or not isinstance(exc, Exception):     # never re-raise SystemExit & co in the worker
-        exc = type(type_name, (Exception,), {"permanent": bool(rest and rest[0])})(message)
+        exc = type(type_name, (Exception,), {"permanent": permanent})(message)
     exc.__cause__ = _RemoteTraceback(tb)
     raise exc
 

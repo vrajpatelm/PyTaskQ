@@ -713,7 +713,7 @@ async def _put_back(r, worker_id: str, raw: str, note: str, side: str = "front",
             if isinstance(data.get("workflow"), dict):
                 try:
                     from pytaskq import workflows
-                    await workflows.step_finished(r, data["workflow"], "failed", error=_recovery_error(MAX_RECOVERIES))
+                    await workflows.step_finished(r, data["workflow"], "failed", error=error)
                 except Exception as e:
                     logger.error(f"[Workflow] Couldn't record step {task_id} ({queueing.error_text(e)}).")
         if result != -2:
@@ -1078,10 +1078,7 @@ async def _periodic():
             try:
                 if await is_leader():
                     await redis_health.check_eviction(redis_client.r, "Worker")
-                    other = await redis_health.other_prefix_data(redis_client.r)
-                    if other:
-                        logger.warning(f"[Redis] {other}. The web app and every worker must use the same "
-                                       f"REDIS_KEY_PREFIX, or they don't see each other's jobs (docs/REDIS.md).")
+                    await _warn_other_prefix(redis_client.r)
             except Exception:
                 pass
         try:
@@ -1240,7 +1237,7 @@ async def _hand_back(r, tasks, task_json, task_id) -> bool:
     """
     now = clock.now()
     since = tasks.handed_back_since or now
-    limit = float(HAND_BACK_FOR)
+    limit = HAND_BACK_FOR
     if now - since >= limit:
         return False
     somewhere = await queueing.worker_has_task(r, tasks.task_name)
@@ -2179,6 +2176,10 @@ async def _check_redis_setup(r) -> None:
         log = logger.error if problem["level"] == "critical" else logger.warning
         log(f"[Redis] {problem['title']}. {problem['detail']}")
     await redis_health.check_eviction(r, "Worker")       # the baseline later checks compare with
+    await _warn_other_prefix(r)
+
+
+async def _warn_other_prefix(r) -> None:
     other = await redis_health.other_prefix_data(r)
     if other:
         logger.warning(f"[Redis] {other}. The web app and every worker must use the same REDIS_KEY_PREFIX, or "
