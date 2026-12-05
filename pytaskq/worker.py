@@ -1690,7 +1690,7 @@ async def handle_task(task_json, sem, loop, process_pool, thread_pool):
                                 "move an invalid job to dead letters")
             return
         _running[tasks.task_id] = tasks.task_name
-        _jobs[tasks.task_id] = context.Job(tasks.task_id, _progress.put)
+        _jobs[tasks.task_id] = context.Job(tasks.task_id, _progress.put, task_name=tasks.task_name)
         try:
             await _run(r, tasks, task_json, process_pool, thread_pool)
         finally:
@@ -1796,21 +1796,17 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
                 # A workflow step gets the previous stage's result first, read from the workflow now.
                 previous = await workflows.stage_input(r, tasks.workflow["id"], int(tasks.workflow.get("stage", 0)))
                 args = [previous, *args]
-            ctx = _jobs.get(task_id) or context.Job(task_id, _progress.put)
+            ctx = _jobs.get(task_id) or context.Job(task_id, _progress.put, task_name=tasks.task_name)
 
             if context.is_async_callable(func) or task_type == "async":
                 execute = _run_async(func, args, kwargs, timeout, task_id, tasks.task_name, started, ctx)
             else:
                 pool = _pool_for(task_type, process_pool, thread_pool)
-                if isinstance(pool, IoPool) and pool.all_stuck:
+                if not pool.can_take:
                     await _leave_for_other_workers(r, tasks, task_json)
                     span.set_attribute("task.status", "PutBack")
                     return
-                if isinstance(pool, IoPool):
-                    execute = pool.execute(func, args, kwargs, timeout, started, (task_id, tasks.task_name),
-                                           job=ctx)
-                else:
-                    execute = pool.execute(func, args, kwargs, timeout, started, job=ctx)
+                execute = pool.execute(func, args, kwargs, timeout, started, job=ctx)
             result = await _stoppable(execute, ctx)
 
         except JobCancelled:

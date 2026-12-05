@@ -350,6 +350,11 @@ class CpuPool:
         task.add_done_callback(self._restarting.discard)
 
     # ── running a job ────────────────────────────────────────────────────────
+    @property
+    def can_take(self) -> bool:
+        """Always: a CPU job waits for a free process (a broken pool raises PoolBroken instead)."""
+        return True
+
     async def execute(self, func: Callable, args, kwargs, timeout: float,
                       started: Callable[[], Awaitable[None]], job=None) -> Any:
         """Wait for a free process, call `started()`, then run the job with its timeout."""
@@ -459,11 +464,18 @@ class IoPool:
     def all_stuck(self) -> bool:
         return len(self.stuck) >= self.size
 
+    @property
+    def can_take(self) -> bool:
+        """False while every thread is still running a timed-out or cancelled job."""
+        return not self.all_stuck
+
     def running_threads(self) -> int:
         return len(self.stuck)
 
     async def execute(self, func: Callable, args, kwargs, timeout: float,
-                      started: Callable[[], Awaitable[None]], label: tuple[str, str] = ("", ""), job=None) -> Any:
+                      started: Callable[[], Awaitable[None]], job=None) -> Any:
+        """Wait for a free thread, call `started()`, then run the job with its timeout."""
+        label = (job.task_id, job.task_name) if job is not None else ("", "")
         slots = self._slots()
         await slots.acquire()
         keep_slot = False

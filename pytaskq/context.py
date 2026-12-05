@@ -36,6 +36,7 @@ MAX_MESSAGE = 200
 class Job:
     task_id: str
     report: Callable[[str, Optional[float], Optional[str]], None]
+    task_name: str = ""
     cancel: threading.Event = field(default_factory=threading.Event)
     stop: Optional[Callable[[], object]] = None      # set by the worker while the job runs
     left_running: Optional[object] = None            # code still running after a timeout or cancel

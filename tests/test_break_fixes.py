@@ -22,7 +22,7 @@ import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 import pytaskq.worker as worker
-from pytaskq import PyTaskQ
+from pytaskq import PyTaskQ, context
 from pytaskq.core import clock, queueing
 from pytaskq.core.config import settings
 from pytaskq.pools import CpuPool, IoPool, ProcessCrashed, TaskTimeoutError
@@ -170,7 +170,8 @@ async def test_b2_cpu_timeout_stops_the_process_and_later_jobs_run(cpu_pool):
 async def test_b2_io_timeout_keeps_the_thread_slot_until_the_code_returns():
     pool = IoPool(1)
     with pytest.raises(TaskTimeoutError, match="can't stop a running thread"):
-        await pool.execute(brk_tasks.quick, (1.0,), {}, 0.2, nothing, ("t1", "quick"))
+        await pool.execute(brk_tasks.quick, (1.0,), {}, 0.2, nothing,
+                           job=context.Job("t1", lambda *a: None, task_name="quick"))
     assert pool.all_stuck and pool.stuck[next(iter(pool.stuck))][:2] == ("t1", "quick")
     # The next job waits for the thread, and its 0.5 s timeout only starts once it runs.
     # (0.4.0: it waited inside the executor behind the stuck thread and timed out without running.)
@@ -198,7 +199,8 @@ async def test_b2_worker_leaves_io_jobs_for_others_when_every_thread_is_stuck(en
     r = env
     io = IoPool(1)
     with pytest.raises(TaskTimeoutError):
-        await io.execute(brk_tasks.quick, (1.0,), {}, 0.1, nothing, ("old", "quick"))
+        await io.execute(brk_tasks.quick, (1.0,), {}, 0.1, nothing,
+                         job=context.Job("old", lambda *a: None, task_name="quick"))
     worker._pools["io"] = io
     try:
         raw = await queue_and_pop(r, queueing.new_payload("quick", task_id="q1"))
