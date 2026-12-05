@@ -1,5 +1,24 @@
 # Upgrading
 
+## From 0.7.1 to the next release
+
+No settings change and nothing in Redis needs converting. Workers of both versions can run side by side during a rolling upgrade (`rate_limit` keeps its key format and adds one key, `limit:started_by:<task>`).
+
+- **A job cancelled while it runs now always ends Cancelled.** Before, if its code finished before its worker saw the request, it ended Success although `cancel()` had answered `"stopping"`. Its result is discarded. (A job whose code failed with no retries left is still a dead letter, with its error.)
+- **After Redis was unreachable for longer than `WORKER_HEARTBEAT_TTL`, dead workers' jobs are recovered up to one `WORKER_HEARTBEAT_TTL` later** than before: the leader first lets live workers send a heartbeat. Before, it treated every worker as dead and ran their jobs again.
+- **If your tests patch the worker's internals:** `pytaskq/worker.py` is now the package `pytaskq/worker/`. What apps and the CLI use is still importable from `pytaskq.worker` (`consumer_task`, `set_tasks`, `handle_task`, the scripts). Settings and run state moved:
+
+  | Was | Now |
+  |---|---|
+  | `worker.TASKS`, `worker.QUEUES`, `worker.WORKER_ID`, `worker.CPU_WORKERS`, `worker.IO_WORKERS`, `worker.TASK_TIMEOUT`, `worker.HEARTBEAT_TTL`… | `worker.conf.TASKS`, `worker.conf.QUEUES`, … |
+  | `worker.EXIT_CODE`, `worker.THREADS_LEFT_RUNNING`, `worker.active_tasks`, `worker._held`… | `worker.run.exit_code`, `worker.run.threads_left_running`, `worker.run.active_tasks`, `worker.run.held`… |
+  | `worker.reset_run_state()` | `worker.run.reset()` |
+  | `worker.shutdown_event` | `worker.state.shutdown_event` |
+  | `worker._with_retries`, `worker._processing_key`, `worker._put_back`, `worker._recover_worker` | `worker.retry.with_retries`, `worker.conf.processing_key`, `worker.recovery.put_back`, `worker.recovery.recover_worker` |
+  | `worker.PRIORITY_POP_SCRIPT`, `worker.pop_call` | removed (unused since 0.7.0): `worker.PRIORITY_POP_MANY_SCRIPT`, `worker.pop_many_call(queues, turn, 1)` |
+
+  Patch the module that reads a value (`patch.object(worker.conf, "TASKS", …)`), not `pytaskq.worker` itself.
+
 ## From 0.7.0 to 0.7.1
 
 A patch release: no settings change and nothing in Redis needs converting. Upgrade the dashboard and every worker together.
