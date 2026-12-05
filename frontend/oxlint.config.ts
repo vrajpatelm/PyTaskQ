@@ -10,7 +10,6 @@ export default defineConfig({
     'react/only-export-components': ['warn', { allowConstantExport: true }],
 
     // Temporarily off while migrating to the preset: each gets its own commit (fixed, or kept off with a reason).
-    'react/button-has-type': 'off',
     'typescript/no-misused-promises': 'off',
     'unicorn/catch-error-name': 'off',
     'typescript/no-floating-promises': 'off',

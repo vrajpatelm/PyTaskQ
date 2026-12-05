@@ -49,7 +49,7 @@ function AccountSection({ me, onSignOut, notify }) {
     <Section
       title="Your account"
       description={`Signed in as ${me.username} · ${ROLE_LABEL[me.role]}: ${ROLE_HELP[me.role].toLowerCase()}.`}
-      actions={<button className="btn btn-ghost btn-sm" onClick={onSignOut}><LogOut size={14} /> Sign out</button>}
+      actions={<button type="button" className="btn btn-ghost btn-sm" onClick={onSignOut}><LogOut size={14} /> Sign out</button>}
     >
       <form className="inline-form" onSubmit={submit}>
         <h3>Change password</h3>
@@ -65,7 +65,7 @@ function AccountSection({ me, onSignOut, notify }) {
           </label>
         </div>
         <FormError message={error} />
-        <div><button className="btn btn-secondary btn-sm" disabled={busy}><KeyRound size={14} /> Change password</button></div>
+        <div><button type="submit" className="btn btn-secondary btn-sm" disabled={busy}><KeyRound size={14} /> Change password</button></div>
         <p className="muted small">Changing it signs you out on every other device.</p>
       </form>
     </Section>
@@ -115,12 +115,12 @@ function TokensSection({ me, notify }) {
           <p><strong>Copy your new token now.</strong> For your security it won’t be shown again.</p>
           <div className="token-row"><code>{fresh}</code><CopyButton text={fresh} label="Copy token" /></div>
           <pre className="code">{`curl ${origin}/tasks -H "Authorization: Bearer ${fresh}"`}</pre>
-          <button className="btn btn-ghost btn-sm" onClick={() => setFresh(null)}>I’ve saved it</button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setFresh(null)}>I’ve saved it</button>
         </div>
       )}
       <form className="inline-row" onSubmit={create}>
         <input value={name} onChange={e => setName(e.target.value)} placeholder="What is it for? e.g. deploy script" maxLength={60} aria-label="Token name" />
-        <button className="btn btn-secondary btn-sm"><Plus size={14} /> Create token</button>
+        <button type="submit" className="btn btn-secondary btn-sm"><Plus size={14} /> Create token</button>
       </form>
       {tokens.length === 0 ? (
         <p className="muted small">You have no API tokens.</p>
@@ -137,20 +137,20 @@ function TokensSection({ me, notify }) {
                         <input value={editing.name} autoFocus maxLength={60} aria-label="New token name"
                           onChange={e => setEditing({ ...editing, name: e.target.value })}
                           onKeyDown={e => { if (e.key === 'Escape') { setEditing(null); } }} />
-                        <button className="btn btn-secondary btn-sm" disabled={!editing.name.trim()}>Save</button>
+                        <button type="submit" className="btn btn-secondary btn-sm" disabled={!editing.name.trim()}>Save</button>
                         <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditing(null)}>Cancel</button>
                       </form>
                     ) : (
                       <span className="name-cell">
                         {t.name}
-                        <button className="icon-btn" aria-label={`Rename ${t.name}`} title="Rename"
+                        <button type="button" className="icon-btn" aria-label={`Rename ${t.name}`} title="Rename"
                           onClick={() => setEditing({ id: t.id, name: t.name })}><Pencil size={13} /></button>
                       </span>
                     )}
                   </td>
                   <td title={formatClock(t.created_at)}>{timeAgo(t.created_at)}</td>
                   <td>{t.last_used_at ? timeAgo(t.last_used_at) : <span className="muted">never</span>}</td>
-                  <td><div className="row-actions"><button className="btn btn-ghost btn-sm" onClick={() => revoke(t.id)}>Revoke</button></div></td>
+                  <td><div className="row-actions"><button type="button" className="btn btn-ghost btn-sm" onClick={() => revoke(t.id)}>Revoke</button></div></td>
                 </tr>
               ))}
             </tbody>
@@ -305,7 +305,7 @@ function TeamSection({ me, notify }) {
                   <td>
                     <div className="row-actions">
                       {!self && (
-                        <button className="btn btn-ghost btn-sm"
+                        <button type="button" className="btn btn-ghost btn-sm"
                           onClick={() => act(() => api(`/auth/users/${u.username}`, { method: 'PATCH', body: { disabled: !u.disabled } }),
                             u.disabled ? `${u.username} can sign in again.` : `${u.username} was signed out and can’t sign in.`)}>
                           {u.disabled ? 'Enable' : 'Disable'}
@@ -313,11 +313,11 @@ function TeamSection({ me, notify }) {
                       )}
                       {!self && (confirmDelete === u.username ? (
                         <>
-                          <button className="btn btn-danger btn-sm" onClick={() => { setConfirmDelete(null); act(() => api(`/auth/users/${u.username}`, { method: 'DELETE' }), `${u.username} was removed.`); }}>Remove {u.username}</button>
-                          <button className="btn btn-ghost btn-sm" onClick={() => setConfirmDelete(null)}>Keep</button>
+                          <button type="button" className="btn btn-danger btn-sm" onClick={() => { setConfirmDelete(null); act(() => api(`/auth/users/${u.username}`, { method: 'DELETE' }), `${u.username} was removed.`); }}>Remove {u.username}</button>
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmDelete(null)}>Keep</button>
                         </>
                       ) : (
-                        <button className="btn btn-ghost btn-sm" aria-label={`Remove ${u.username}`} onClick={() => setConfirmDelete(u.username)}><Trash2 size={14} /></button>
+                        <button type="button" className="btn btn-ghost btn-sm" aria-label={`Remove ${u.username}`} onClick={() => setConfirmDelete(u.username)}><Trash2 size={14} /></button>
                       ))}
                     </div>
                   </td>
@@ -333,7 +333,7 @@ function TeamSection({ me, notify }) {
         <select value={inviteRole} onChange={e => setInviteRole(e.target.value)} aria-label="Role for the invite">
           {ROLES.map(r => <option key={r} value={r}>{ROLE_LABEL[r]}</option>)}
         </select>
-        <button className="btn btn-secondary btn-sm" onClick={invite}><Link2 size={14} /> Create invite link</button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={invite}><Link2 size={14} /> Create invite link</button>
         <span className="muted small">{ROLE_HELP[inviteRole]}.</span>
       </div>
       {link && (
@@ -353,7 +353,7 @@ function TeamSection({ me, notify }) {
                   <td>{i.created_by}</td>
                   <td title={formatClock(i.expires_at)}>{inDays(i.expires_at)}</td>
                   <td><div className="row-actions">
-                    <button className="btn btn-ghost btn-sm" onClick={() => act(() => api(`/auth/invites/${i.id}`, { method: 'DELETE' }), 'Invite revoked.')}>Revoke</button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => act(() => api(`/auth/invites/${i.id}`, { method: 'DELETE' }), 'Invite revoked.')}>Revoke</button>
                   </div></td>
                 </tr>
               ))}

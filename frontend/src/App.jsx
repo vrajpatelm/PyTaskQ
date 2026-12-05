@@ -68,7 +68,7 @@ function Toasts({ toasts, dismiss }) {
       {toasts.map(t => (
         <div key={t.id} className={`toast toast-${t.type}`}>
           <span>{t.msg}</span>
-          <button className="icon-btn" onClick={() => dismiss(t.id)} aria-label="Dismiss"><X size={14} /></button>
+          <button type="button" className="icon-btn" onClick={() => dismiss(t.id)} aria-label="Dismiss"><X size={14} /></button>
         </div>
       ))}
     </div>
@@ -103,7 +103,7 @@ function Lifecycle({ m, onAdvice }) {
         {full || nearly ? (
           <div className="stage-note queue-full" role="status">
             {full ? `${which} full: new jobs are refused.` : `${which} nearly full.`}{' '}
-            <button className="link" onClick={onAdvice}>What to change</button>
+            <button type="button" className="link" onClick={onAdvice}>What to change</button>
           </div>
         ) : (
           <div className="stage-note split">
@@ -151,7 +151,7 @@ function QueueStrip({ m, active, onPick, canOperate, notify }) {
         const stranded = q.total > 0 && q.workers === 0 && !q.paused;
         return (
           <div key={q.name} className={`queue-chip-wrap ${q.paused ? 'paused' : ''}`}>
-            <button className={`queue-chip ${stranded ? 'stranded' : ''} ${q.paused ? 'paused' : ''} ${active === q.name ? 'active' : ''}`}
+            <button type="button" className={`queue-chip ${stranded ? 'stranded' : ''} ${q.paused ? 'paused' : ''} ${active === q.name ? 'active' : ''}`}
               aria-pressed={active === q.name} onClick={() => onPick(active === q.name ? '' : q.name)}
               title={q.paused ? `Paused: workers don't start new jobs from '${q.name}'`
                 : stranded ? 'Jobs are waiting but no running worker serves this queue' : `Show jobs on queue '${q.name}'`}>
@@ -163,7 +163,7 @@ function QueueStrip({ m, active, onPick, canOperate, notify }) {
               </span>
             </button>
             {canOperate && (
-              <button className="icon-btn queue-pause" onClick={() => toggle(q)} disabled={busy === q.name}
+              <button type="button" className="icon-btn queue-pause" onClick={() => toggle(q)} disabled={busy === q.name}
                 aria-label={q.paused ? `Resume queue ${q.name}` : `Pause queue ${q.name}`}
                 title={q.paused ? 'Resume: workers take jobs from this queue again' : 'Pause: stop starting new jobs from this queue'}>
                 {q.paused ? <Play size={14} /> : <Pause size={14} />}
@@ -323,7 +323,7 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
       <div className="toolbar">
         <div className="chips" role="tablist" aria-label="Filter by status">
           {FILTERS.map(f => (
-            <button key={f.id || 'all'} role="tab" aria-selected={filter === f.id}
+            <button type="button" key={f.id || 'all'} role="tab" aria-selected={filter === f.id}
               className={`chip ${filter === f.id ? 'active' : ''}`} onClick={() => changeFilter(setFilter)(f.id)}>
               {f.label}
             </button>
@@ -354,11 +354,11 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
         </label>
         <div className="list-bar-right">
           {waiting > 0 && (
-            <button className="new-jobs" onClick={showNew}>
+            <button type="button" className="new-jobs" onClick={showNew}>
               <ArrowUp size={14} /> {waiting}{waiting >= 100 ? '+' : ''} new job{waiting === 1 ? '' : 's'}
             </button>
           )}
-          <button className="btn btn-ghost btn-sm" onClick={() => (paused ? showNew() : (setPaused(true), hold()))}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => (paused ? showNew() : (setPaused(true), hold()))}
             aria-pressed={paused} title={paused ? 'Show new jobs as they arrive' : 'Keep this list still'}>
             {paused ? <><Play size={13} /> Resume</> : <><Pause size={13} /> Pause</>}
           </button>
@@ -443,7 +443,7 @@ function TaskDrawer({ taskId, onClose, notify, refreshKey, canOperate }) {
             <h2>{task?.task_name || 'Job details'}</h2>
             <code className="task-id">{taskId}</code>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={18} /></button>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close"><X size={18} /></button>
         </header>
 
         {error && <div className="notice notice-error">{error}</div>}
@@ -484,7 +484,7 @@ function TaskDrawer({ taskId, onClose, notify, refreshKey, canOperate }) {
             <div className="drawer-actions">
               <CopyButton text={taskId} />
               {canOperate && CANCELLABLE.has(task.status) && (
-                <button className="btn btn-danger btn-sm" onClick={cancel} disabled={busy || !!task.cancel_requested_at}>
+                <button type="button" className="btn btn-danger btn-sm" onClick={cancel} disabled={busy || !!task.cancel_requested_at}>
                   <Ban size={14} /> {task.status === 'Processing' ? (task.cancel_requested_at ? 'Stopping…' : 'Stop job') : 'Cancel job'}
                 </button>
               )}
@@ -601,19 +601,19 @@ function WorkflowDetail({ id, onClose, onOpenJob, notify, canOperate, refreshKey
         </div>
         <div className="wf-actions">
           {canOperate && (wf.status === 'Running' || wf.status === 'Failed') && (
-            <button className="btn btn-danger btn-sm" disabled={busy}
+            <button type="button" className="btn btn-danger btn-sm" disabled={busy}
               onClick={() => act(`/workflows/${encodeURIComponent(id)}/cancel`, () => 'Workflow cancelled.')}>
               <Ban size={14} /> Cancel workflow
             </button>
           )}
           {canOperate && hasFailed && wf.status === 'Failed' && (
-            <button className="btn btn-secondary btn-sm" disabled={busy}
+            <button type="button" className="btn btn-secondary btn-sm" disabled={busy}
               onClick={() => act(`/workflows/${encodeURIComponent(id)}/retry`,
                 r => `Retrying ${r.retried} failed step${r.retried === 1 ? '' : 's'}. The workflow carries on when ${r.retried === 1 ? 'it succeeds' : 'they succeed'}.`)}>
               <RotateCcw size={14} /> Retry failed steps
             </button>
           )}
-          <button className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
         </div>
       </header>
       <ol className="wf-stages">
@@ -623,7 +623,7 @@ function WorkflowDetail({ id, onClose, onOpenJob, notify, canOperate, refreshKey
             {st.steps.map(step => {
               const ran = !['Pending', 'Skipped', 'Gone'].includes(step.status);
               return (
-                <button key={step.step_id} className="wf-step" disabled={!ran}
+                <button type="button" key={step.step_id} className="wf-step" disabled={!ran}
                   onClick={() => ran && onOpenJob(step.step_id)}
                   title={step.error || (ran ? 'Open this job' : 'Hasn\'t run')}>
                   <span className="wf-step-name">{step.task}</span>
@@ -742,7 +742,7 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
             {rows.length} found · looked through {scanned.toLocaleString()} of {Number(page.kept || 0).toLocaleString()} kept jobs
           </span>
           {page.next && (
-            <button className="btn btn-ghost btn-sm" onClick={() => run(page.next)} disabled={busy}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => run(page.next)} disabled={busy}>
               {busy ? 'Searching…' : 'Look further back'}
             </button>
           )}
@@ -823,7 +823,7 @@ function RunView({ registered, onQueued, notify }) {
           <ul>
             {visible.map(t => (
               <li key={t.name}>
-                <button className={`task-pick ${t.name === name ? 'active' : ''}`} onClick={() => { setName(t.name); setValues({}); }}>
+                <button type="button" className={`task-pick ${t.name === name ? 'active' : ''}`} onClick={() => { setName(t.name); setValues({}); }}>
                   <span className="task-pick-name"><TypeIcon type={t.type} /> {t.name}</span>
                   {t.doc && <span className="task-pick-doc">{t.doc}</span>}
                   {(t.cron || (t.queue && t.queue !== 'default')) && (
@@ -960,18 +960,18 @@ function DeadLettersView({ items, notify, onOpen, canOperate }) {
       <div className="toolbar">
         <p className="muted small">These jobs failed every retry. Fix the cause, then replay them. Entries marked “(invalid job)” weren’t valid jobs at all; they’re kept so you can see what was sent.</p>
         {canOperate && <div className="toolbar-right">
-          <button className="btn btn-secondary btn-sm" onClick={() => act('/dlq/retry_all', r => `Replaying ${r.retried} job${r.retried === 1 ? '' : 's'}.`)}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => act('/dlq/retry_all', r => `Replaying ${r.retried} job${r.retried === 1 ? '' : 's'}.`)}>
             <RotateCcw size={14} /> Replay all
           </button>
           {confirmPurge ? (
             <>
-              <button className="btn btn-danger btn-sm" onClick={() => { setConfirmPurge(false); act('/dlq/purge_all', () => 'Dead letters deleted.'); }}>
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => { setConfirmPurge(false); act('/dlq/purge_all', () => 'Dead letters deleted.'); }}>
                 Delete {items.length}
               </button>
-              <button className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(false)}>Keep them</button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(false)}>Keep them</button>
             </>
           ) : (
-            <button className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(true)}><Trash2 size={14} /> Delete all</button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(true)}><Trash2 size={14} /> Delete all</button>
           )}
         </div>}
       </div>
@@ -982,7 +982,7 @@ function DeadLettersView({ items, notify, onOpen, canOperate }) {
             {items.map(t => (
               <tr key={t.task_id}>
                 <td>
-                  <button className="link" onClick={() => onOpen(t.task_id)}>{t.task_name}</button>
+                  <button type="button" className="link" onClick={() => onOpen(t.task_id)}>{t.task_name}</button>
                   <div className="task-id">{t.invalid ? t.task_id : t.task_id.slice(0, 8)}</div>
                 </td>
                 <td className="error-cell">
@@ -993,8 +993,8 @@ function DeadLettersView({ items, notify, onOpen, canOperate }) {
                 <td className="num">{(t.retry_count || 0) + 1}</td>
                 <td>
                   {canOperate && <div className="row-actions">
-                    {!t.invalid && <button className="btn btn-secondary btn-sm" onClick={() => act(`/dlq/replay/${t.task_id}`, () => `${t.task_name} replayed.`)}><RotateCcw size={14} /> Replay</button>}
-                    <button className="btn btn-ghost btn-sm" onClick={() => act(`/dlq/purge/${t.task_id}`, () => 'Dead letter deleted.')} aria-label={`Delete ${t.task_name}`}><Trash2 size={14} /></button>
+                    {!t.invalid && <button type="button" className="btn btn-secondary btn-sm" onClick={() => act(`/dlq/replay/${t.task_id}`, () => `${t.task_name} replayed.`)}><RotateCcw size={14} /> Replay</button>}
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => act(`/dlq/purge/${t.task_id}`, () => 'Dead letter deleted.')} aria-label={`Delete ${t.task_name}`}><Trash2 size={14} /></button>
                   </div>}
                 </td>
               </tr>
@@ -1130,7 +1130,7 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
           <span className={`conn ${connected && !redisProblem ? 'live' : ''}`} title={redisProblem || undefined}>
             <span className="dot" /> {!connected ? 'Reconnecting…' : redisProblem ? (redisProblem.startsWith('Redis is full') ? 'Redis is full' : 'Redis unreachable') : 'Live'}
           </span>
-          <button className="user-chip" onClick={() => setTab('settings')} title="Account settings">
+          <button type="button" className="user-chip" onClick={() => setTab('settings')} title="Account settings">
             <UserRound size={14} />
             <span>{authEnabled ? me.username : 'Sign-in off'}</span>
             {authEnabled && <span className="role">{ROLE_LABEL[me.role]}</span>}
@@ -1182,7 +1182,7 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
         toasts={toasts.map(t => ({
           ...t,
           msg: t.taskId
-            ? <>{t.msg} <button className="link" onClick={() => { setOpenId(t.taskId); setTab('jobs'); }}>View job</button></>
+            ? <>{t.msg} <button type="button" className="link" onClick={() => { setOpenId(t.taskId); setTab('jobs'); }}>View job</button></>
             : t.msg,
         }))}
         dismiss={id => setToasts(t => t.filter(x => x.id !== id))}
@@ -1249,7 +1249,7 @@ export default function App() {
       <div className="auth-page"><main className="auth-card">
         <h1>PyTaskQ</h1>
         <p className="notice notice-error">{error}</p>
-        <button className="btn btn-secondary" onClick={refresh}>Try again</button>
+        <button type="button" className="btn btn-secondary" onClick={refresh}>Try again</button>
       </main></div>
     );
   }
