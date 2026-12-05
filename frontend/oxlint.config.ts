@@ -10,8 +10,14 @@ export default defineConfig({
     'react/only-export-components': ['warn', { allowConstantExport: true }],
 
     // Temporarily off while migrating to the preset: each gets its own commit (fixed, or kept off with a reason).
-    'typescript/no-misused-promises': 'off',
     'unicorn/catch-error-name': 'off',
     'typescript/use-unknown-in-catch-callback-variable': 'off',
   },
+  overrides: [
+    {
+      // React event handlers may be async; each one catches its own errors and shows them.
+      files: ['**/*.jsx'],
+      rules: { 'typescript/no-misused-promises': ['error', { checksVoidReturn: { attributes: false } }] },
+    },
+  ],
 });
