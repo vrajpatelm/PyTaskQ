@@ -31,6 +31,7 @@ import re
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -42,9 +43,11 @@ from opentelemetry import trace
 from redis import exceptions as redis_errors
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from pytaskq import context
+from pytaskq import context, workflows
+from pytaskq.app import _deliver_webhook, describe_tasks
 from pytaskq.core import clock
 from pytaskq.core import fleet
+from pytaskq.core import pressure
 from pytaskq.core import queueing
 from pytaskq.core import redis_client
 from pytaskq.core import redis_health
@@ -71,7 +74,6 @@ def set_tasks(tasks_dict, app_name: str = ""):
     TASKS.update(tasks_dict)
     if "_deliver_webhook" not in TASKS:
         # Webhooks must work for every app, even one built from a plain dict.
-        from pytaskq.app import _deliver_webhook
         TASKS["_deliver_webhook"] = {"handler": _deliver_webhook, "type": "io"}
     if app_name:
         APP_NAME = app_name
@@ -586,7 +588,6 @@ async def zombie_sweeper():
             continue
         try:
             await _sweep_dead_workers()
-            from pytaskq import workflows
             await workflows.sweep(redis_client.r)  # stuck workflow stages
             if rounds % 30 == 0:                   # every ~5 minutes
                 dropped = await queueing.prune_queues(redis_client.r)
@@ -712,7 +713,6 @@ async def _put_back(r, worker_id: str, raw: str, note: str, side: str = "front",
                          f"another worker. Replay it from the dashboard once the cause is fixed.")
             if isinstance(data.get("workflow"), dict):
                 try:
-                    from pytaskq import workflows
                     await workflows.step_finished(r, data["workflow"], "failed", error=error)
                 except Exception as e:
                     logger.error(f"[Workflow] Couldn't record step {task_id} ({queueing.error_text(e)}).")
@@ -1058,7 +1058,6 @@ async def _loop_ticker():
 
 
 async def _publish_registry():
-    from pytaskq.app import describe_tasks
     if TASKS:
         await queueing.publish_registry(redis_client.r, describe_tasks(TASKS), worker=True)
 
@@ -1069,7 +1068,6 @@ async def _periodic():
     also checks once a minute that Redis hasn't started evicting keys and that no data sits under
     another REDIS_KEY_PREFIX.
     """
-    from pytaskq.core import pressure
     last_registry = time.monotonic()
     last_health = float("-inf")
     while True:
@@ -1241,10 +1239,6 @@ async def _hand_back(r, tasks, task_json, task_id) -> bool:
     if now - since >= limit:
         return False
     somewhere = await queueing.worker_has_task(r, tasks.task_name)
-    payload = json.loads(task_json)
-    payload["bounces"] = tasks.bounces + 1
-    payload["handed_back_since"] = since
-    raw = json.dumps(payload)
     if somewhere:
         due = now + random.uniform(0.5, 2.0)    # via the delayed set, so it doesn't bounce straight back here
         note = (f"Waiting for a worker that has task '{tasks.task_name}' (worker {WORKER_ID} serves queue "
@@ -1254,10 +1248,8 @@ async def _hand_back(r, tasks, task_json, task_id) -> bool:
         left = max(0, round(since + limit - now))
         note = (f"No running worker has task '{tasks.task_name}' yet (a deploy in progress? deploy workers first "
                 f"when adding a task). It waits up to {left}s more (UNKNOWN_TASK_WAIT), then fails.")
-    await _with_retries(lambda _: r.eval(HAND_BACK_SCRIPT, 3, _processing_key(), rkey("delayed_tasks"),
-                                         queueing.task_key(task_id), task_json, raw, repr(due), note),
-                        "hand a job back", task_id)
-    from pytaskq.core import pressure
+    await _wait_in_delayed_set(r, tasks, task_json, due, {"bounces": tasks.bounces + 1, "handed_back_since": since},
+                               note, field="note")
     pressure.record("handed_back", f"'{tasks.task_name}' on queue '{tasks.queue}' (worker {WORKER_ID} lacks it)")
     return True
 
@@ -1331,17 +1323,18 @@ def _waiting_entry(payload_json: str) -> str:
             f"{data.get('task_id', '')}\n{payload_json}")
 
 
-async def _wait_in_delayed_set(r, tasks, task_json, due: float, changes: dict, note: str) -> None:
+async def _wait_in_delayed_set(r, tasks, task_json, due: float, changes: dict, note: str,
+                               field: str = "waiting_for") -> None:
     """
     Put a popped job back in the delayed set until `due`, without counting a retry.
-    Why it waits goes in the `waiting_for` field, which is cleared when the job starts.
+    Why it waits goes in `field`: `waiting_for` is cleared when the job starts; `note` stays.
     """
     payload = json.loads(task_json)
     payload.update(changes)
     raw = json.dumps(payload)
     await _with_retries(lambda _: r.eval(HAND_BACK_SCRIPT, 3, _processing_key(), rkey("delayed_tasks"),
                                          queueing.task_key(tasks.task_id), task_json, raw, repr(due), note,
-                                         "waiting_for"),
+                                         field),
                         "put a job back to wait", tasks.task_id)
 
 
@@ -1522,7 +1515,6 @@ async def _record_cancelled(r, tasks, task_json, started_at) -> None:
 
 async def _workflow_step(r, tasks, outcome: str, value=None, error: str = "") -> None:
     """Tell the job's workflow that this step is done (and start the next stage when it's the last one)."""
-    from pytaskq import workflows
     try:
         await _with_retries(lambda _: workflows.step_finished(r, tasks.workflow, outcome, value, error),
                             "advance a workflow", tasks.task_id)
@@ -1825,7 +1817,6 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
             args, kwargs = tasks.args, tasks.kwargs
             if tasks.workflow and tasks.workflow.get("input"):
                 # A workflow step gets the previous stage's result first, read from the workflow now.
-                from pytaskq import workflows
                 previous = await workflows.stage_input(r, tasks.workflow["id"], int(tasks.workflow.get("stage", 0)))
                 args = [previous, *args]
             ctx = _jobs.get(task_id) or context.Job(task_id, _progress.put)
@@ -1902,7 +1893,6 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
         if tasks.workflow:
             # Kept with the job, so the leader's sweep can pass it on if this worker stops before
             # telling the workflow.
-            from pytaskq import workflows
             wf_result = workflows.result_json(result)
             if not settings.MAX_RESULT_BYTES or len(wf_result) <= settings.MAX_RESULT_BYTES:
                 await _with_retries(lambda _: r.hset(queueing.task_key(task_id), "wf_result", wf_result),
@@ -1992,7 +1982,6 @@ def _pid_alive(pid: int) -> Optional[bool]:
 
 
 def _boot_file() -> str:
-    import tempfile
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", WORKER_ID)[:100]
     return os.path.join(tempfile.gettempdir(), f"pytaskq-worker-{safe}.boot")
 
