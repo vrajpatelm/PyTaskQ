@@ -527,3 +527,17 @@ async def test_cancel_workflow_leaves_a_finished_one_alone(r, status):
 async def test_cancel_workflow_for_an_unknown_id_returns_nothing(r):
     assert await ev(r, workflows.CANCEL_WORKFLOW_SCRIPT, [WF, RUNNING], ["9.0", "x", "w1"]) is None
     assert not await r.exists(WF)
+
+
+# ── Every literal code an outcome script returns has a name in Python ─────────
+
+@pytest.mark.parametrize("script, codes", [
+    ("COMPLETE_SCRIPT", "Recorded"), ("FAIL_SCRIPT", "Recorded"), ("CANCELLED_RUN_SCRIPT", "Recorded"),
+    ("PUT_BACK_SCRIPT", "PutBack"), ("STARTED_SCRIPT", "Started"),
+])
+def test_every_code_an_outcome_script_returns_is_named(script, codes):
+    import re
+    from pytaskq import worker_scripts
+    returned = {int(n) for n in re.findall(r"return (-?\d+)\b", getattr(worker_scripts, script))}
+    named = {int(c) for c in getattr(worker_scripts, codes)}
+    assert returned and returned <= named, f"{script} returns {sorted(returned - named)} with no name in {codes}"

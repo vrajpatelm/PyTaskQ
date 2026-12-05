@@ -1,9 +1,34 @@
 """Lua scripts the worker runs. Each one is a single atomic step in Redis."""
 
+from enum import IntEnum
 from pytaskq.core import queueing
 from pytaskq.core.keys import fill_scripts
 from pytaskq.core.redis_health import OOM_PROBE
 
+
+
+class Recorded(IntEnum):
+    """What COMPLETE_SCRIPT, FAIL_SCRIPT and CANCELLED_RUN_SCRIPT did with an attempt's outcome."""
+    ALREADY = -1        # this attempt recorded it before; only the reply was lost
+    STALE = 0           # this attempt no longer holds the job: nothing written
+    OK = 1
+    TRIMMED = 2         # FAIL_SCRIPT only: recorded, and the oldest dead letters were dropped (DLQ_LIMIT)
+
+
+class PutBack(IntEnum):
+    """What PUT_BACK_SCRIPT did with one entry of a processing list."""
+    FENCE_MOVED = -2    # the job's fence changed since it was read: read it again and retry
+    NOT_LISTED = 0      # the entry wasn't in the list (already handled)
+    DONE = 1            # back on its queue
+    DROPPED = 2         # the entry was dropped: its job had finished (or wasn't a valid job)
+    DEAD_LETTERED = 3   # its worker stopped MAX_RECOVERIES times while running it
+
+
+class Started(IntEnum):
+    """What STARTED_SCRIPT found when a job was about to start."""
+    STALE = -1          # handed to another worker meanwhile: don't run it, don't touch its record
+    CANCELLED = 0
+    OK = 1
 
 # A job's record is gone while it ran (Redis was flushed or lost its data): write its basic fields back
 # from the job itself, so its outcome isn't stored as a nameless half-record.

@@ -25,10 +25,10 @@ async def _take_away(r, how):
     """What the leader's sweeper does to a job whose worker looked dead, while that worker still runs it."""
     raw = (await r.lrange(worker._processing_key(), 0, -1))[0]
     if how == "recovered":
-        assert await worker._put_back(r, worker.WORKER_ID, raw, "recovered", count=False) == 1
+        assert await worker._put_back(r, worker.WORKER_ID, raw, "recovered", count=False) == worker.PutBack.DONE
     else:                                                   # its worker "died" MAX_RECOVERIES times
         with patch.object(worker, "MAX_RECOVERIES", 1):
-            assert await worker._put_back(r, worker.WORKER_ID, raw, "recovered", count=True) == 3
+            assert await worker._put_back(r, worker.WORKER_ID, raw, "recovered", count=True) == worker.PutBack.DEAD_LETTERED
 
 
 def _late_attempt(r, how, outcome):

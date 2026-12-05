@@ -259,6 +259,7 @@ from pytaskq.worker_scripts import (  # noqa: F401  (re-exported: worker.X_SCRIP
     FENCE_SCRIPT, TIMEOUT_FENCE_SCRIPT, LEADER_SCRIPT, COMPLETE_SCRIPT, FAIL_SCRIPT,
     PUT_BACK_SCRIPT, HAND_BACK_SCRIPT, CANCELLED_RUN_SCRIPT, PROGRESS_SCRIPT, LEASE_SCRIPT,
     WAIT_FOR_LEASE_SCRIPT, RELEASE_SCRIPT, RATE_SCRIPT, PROMOTE_SCRIPT, INVALID_SCRIPT, STARTED_SCRIPT,
+    PutBack, Recorded, Started,
     HEARTBEAT_SCRIPT, FORGET_WORKER_SCRIPT, LEADER_RELEASE_SCRIPT, PRIORITY_POP_MANY_SCRIPT,
 )
 
@@ -661,12 +662,12 @@ def _recovery_error(n: int) -> str:
             f"runs native code, give it type=\"cpu\": a crash there only fails the job.")
 
 
-async def _put_back(r, worker_id: str, raw: str, note: str, side: str = "front", count: bool = False) -> int:
+async def _put_back(r, worker_id: str, raw: str, note: str, side: str = "front", count: bool = False) -> PutBack:
     """
     Move one job from a processing list back onto its queue (see PUT_BACK_SCRIPT). Returns its result.
 
     count: the job's worker died while running it, so this is a recovery; at MAX_RECOVERIES the job is
-    dead-lettered instead (3), so one job that crashes every worker can't take the fleet down.
+    dead-lettered instead (DEAD_LETTERED), so one job that crashes every worker can't take the fleet down.
     """
     try:
         data = json.loads(raw)
@@ -674,7 +675,7 @@ async def _put_back(r, worker_id: str, raw: str, note: str, side: str = "front",
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("task_id"), str):
         await _dead_letter_invalid(r, raw, "not a JSON object with a task_id", source=_processing_key(worker_id))
-        return 2
+        return PutBack.DROPPED
     task_id = data["task_id"]
     for _ in range(5):
         current = await r.get(rkey(f"fence:{task_id}"))
@@ -691,8 +692,8 @@ async def _put_back(r, worker_id: str, raw: str, note: str, side: str = "front",
             keys += [rkey("dlq"), queueing.FINISHED_KEY, rkey("stats:failed")]
             argv += [MAX_RECOVERIES, entry, repr(clock.now()), int(settings.RESULT_TTL), max(0, settings.DLQ_LIMIT),
                      *queueing.keep_args(), error]
-        result = int(await r.eval(PUT_BACK_SCRIPT, len(keys), *keys, *argv))
-        if result == 3:
+        result = PutBack(int(await r.eval(PUT_BACK_SCRIPT, len(keys), *keys, *argv)))
+        if result == PutBack.DEAD_LETTERED:
             logger.error(f"[Recovery] Task {task_id} ({data.get('task_name')}): its worker stopped "
                          f"{MAX_RECOVERIES} times while running it. Moved to dead letters instead of handing it to "
                          f"another worker. Replay it from the dashboard once the cause is fixed.")
@@ -701,9 +702,9 @@ async def _put_back(r, worker_id: str, raw: str, note: str, side: str = "front",
                     await workflows.step_finished(r, data["workflow"], "failed", error=error)
                 except Exception as e:
                     logger.error(f"[Workflow] Couldn't record step {task_id} ({queueing.error_text(e)}).")
-        if result != -2:
+        if result != PutBack.FENCE_MOVED:
             return result
-    return -2
+    return PutBack.FENCE_MOVED
 
 
 # ── This worker's own processing list ─────────────────────────────────────────
@@ -747,7 +748,7 @@ async def _reconcile_own_list() -> int:
         result = await _put_back(r, WORKER_ID, raw,
                                  f"Put back by worker {WORKER_ID}: it was listed under this worker but never "
                                  f"reached it (Redis's reply to taking it was lost).", side="front")
-        if result == 1:
+        if result == PutBack.DONE:
             put_back += 1
     if put_back:
         logger.warning(f"[Reconcile] Put back {put_back} job(s) listed under this worker that it never received "
@@ -777,10 +778,10 @@ async def _recover_worker(worker_id: str, note: str, count: bool = False) -> int
         if not items:
             break
         result = await _put_back(r, worker_id, items[0], note, side="front", count=count)
-        if result == -2:
+        if result == PutBack.FENCE_MOVED:
             logger.warning(f"[Sweeper] Job in {key} keeps changing; will try again next round.")
             break
-        if result == 1:
+        if result == PutBack.DONE:
             recovered += 1
             if recovered % 100 == 0 and worker_id != WORKER_ID and not await is_leader():
                 break
@@ -1155,26 +1156,24 @@ async def _record_failure(r, tasks, task_json, task_id, error, max_retries, perm
     flat = [str(x) for kv in fields.items() for x in kv]
 
     async def save(attempt):
-        return int(await r.eval(
+        return Recorded(int(await r.eval(
             FAIL_SCRIPT, 8,
             _processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id), target,
             rkey(f"worker:{WORKER_ID}"), rkey("stats:failed"), queueing.FINISHED_KEY, cancel_key(task_id),
             task_json, str(tasks.fence_token), "1" if attempt else "0", "dead" if dead else "retry",
             entry, due, ttl, max(0, settings.DLQ_LIMIT), task_id, repr(finished_at), *queueing.keep_args(),
             *flat,
-        ))
+        )))
 
     outcome = await _with_retries(save, "record a failure", task_id)
-    if outcome == -1:
-        outcome = 1                         # recorded by this attempt; only the reply was lost
-    if outcome <= 0:
+    if outcome == Recorded.STALE:
         logger.warning(f"Task {task_id}: failure ignored ({error}). This attempt no longer holds the job (it was "
                        f"handed to another worker or dead-lettered while this one ran).")
         return "Discarded"
     if dead:
         if tasks.workflow:
             await _workflow_step(r, tasks, "failed", error=error)
-        if outcome == 2:
+        if outcome == Recorded.TRIMMED:
             logger.warning(f"[DLQ] More than DLQ_LIMIT ({settings.DLQ_LIMIT}) dead letters; the oldest was dropped.")
         if permanent:
             logger.error(f"[DLQ] Task {task_id} failed and isn't retried (retrying can't help). Moving to DLQ. ({error})")
@@ -1480,14 +1479,14 @@ async def _record_cancelled(r, tasks, task_json, started_at) -> None:
     note = "Stopped while running: someone cancelled it." if started_at else "Cancelled before it started."
 
     async def save(attempt):
-        return int(await r.eval(
+        return Recorded(int(await r.eval(
             CANCELLED_RUN_SCRIPT, 5,
             _processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id), queueing.FINISHED_KEY,
             cancel_key(task_id),
             task_json, str(tasks.fence_token), "1" if attempt else "0", task_id, repr(finished_at),
             int(settings.RESULT_TTL), *queueing.keep_args(), note, duration, tasks.attempt,
-        ))
-    if await _with_retries(save, "record a cancelled job", task_id) != 0:
+        )))
+    if await _with_retries(save, "record a cancelled job", task_id) != Recorded.STALE:
         logger.info(f"Task {task_id} ({tasks.task_name}) cancelled{' while running' if started_at else ''}.")
         if tasks.workflow:
             await _workflow_step(r, tasks, "cancelled", error="cancelled")
@@ -1755,17 +1754,17 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
             started_at = clock.now()
 
             async def write(_):
-                return int(await r.eval(STARTED_SCRIPT, 3, queueing.task_key(task_id), cancel_key(task_id),
+                return Started(int(await r.eval(STARTED_SCRIPT, 3, queueing.task_key(task_id), cancel_key(task_id),
                                         rkey(f"fence:{task_id}"),
                                         "task_id", task_id, "task_name", tasks.task_name,
                                         "status", queueing.PROCESSING, "started_at", repr(started_at),
                                         "worker_id", WORKER_ID, "retry_count", tasks.retry_count,
-                                        str(tasks.fence_token)))
+                                        str(tasks.fence_token))))
             outcome = await _with_retries(write, "mark a job as started", task_id)
-            if outcome == -1:
+            if outcome == Started.STALE:
                 started_at = None
                 raise _HandedOver()
-            if not outcome:
+            if outcome == Started.CANCELLED:
                 started_at = None
                 raise JobCancelled()
             logger.info(f"Executing task {task_id} ({tasks.task_name})")
@@ -1879,19 +1878,17 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
         duration_ms = round((finished_at - (started_at or finished_at)) * 1000, 1)
 
         async def save(attempt):
-            return int(await r.eval(
+            return Recorded(int(await r.eval(
                 COMPLETE_SCRIPT, 7,
                 _processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id),
                 rkey(f"worker:{WORKER_ID}"), rkey("stats:completed"), queueing.FINISHED_KEY, cancel_key(task_id),
                 task_json, str(tasks.fence_token), "1" if attempt else "0", task_id, encoded,
                 repr(finished_at), repr(duration_ms), dropped, int(settings.RESULT_TTL), *queueing.keep_args(),
                 tasks.attempt,
-            ))
+            )))
 
         saved = await _with_retries(save, "save a result", task_id)
-        if saved == -1:
-            saved = 1                       # saved by this attempt; only the reply was lost
-        if saved != 1:
+        if saved == Recorded.STALE:
             span.set_attribute("task.status", "Discarded")
             span.set_attribute("task.discard_reason", "no_longer_held")
             logger.warning(f"Task {task_id}: result ignored. This attempt no longer holds the job (it was handed "
