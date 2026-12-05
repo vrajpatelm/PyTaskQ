@@ -15,6 +15,5 @@ export default defineConfig({
     'unicorn/catch-error-name': 'off',
     'typescript/no-floating-promises': 'off',
     'typescript/use-unknown-in-catch-callback-variable': 'off',
-    'typescript/require-array-sort-compare': 'off',
   },
 });

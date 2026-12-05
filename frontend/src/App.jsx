@@ -1112,7 +1112,7 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
   const taskNames = useMemo(() => {
     const s = new Set(registered.filter(t => !t.internal).map(t => t.name));
     tasks.forEach(t => s.add(t.task_name));
-    return [...s].sort();
+    return [...s].sort((a, b) => a.localeCompare(b));
   }, [registered, tasks]);
 
   const workerCount = Math.max(metrics.worker_count || 0, workers.length);
