@@ -1204,49 +1204,112 @@ def _storable_result(result) -> tuple[str, str]:
     return encoded, ""
 
 
-async def _hand_back(r, tasks, task_json, task_id) -> bool:
+# ── Jobs that don't run now ───────────────────────────────────────────────────
+# Every check before a job starts (and right as it starts) raises a Defer saying where the job goes
+# instead; _run applies it in one place. A Defer never uses a retry.
+
+class Defer(Exception):
+    """The job doesn't run now. `apply` moves it where it belongs; `status` is for the trace."""
+    status = "Waiting"
+
+    async def apply(self, r, tasks, task_json: str) -> None:
+        raise NotImplementedError
+
+
+class WaitInDelayedSet(Defer):
+    """Back to the delayed set until `due`; why goes in `field` (see _wait_in_delayed_set)."""
+
+    def __init__(self, due: float, note: str, changes: Optional[dict] = None, field: str = "waiting_for",
+                 status: str = "Waiting"):
+        super().__init__(note)
+        self.due, self.note, self.changes, self.field, self.status = due, note, changes or {}, field, status
+
+    async def apply(self, r, tasks, task_json: str) -> None:
+        await _wait_in_delayed_set(r, tasks, task_json, self.due, self.changes, self.note, self.field)
+
+
+class HandBack(WaitInDelayedSet):
+    """This worker lacks the job's task: back through the delayed set for a worker that has it."""
+
+    async def apply(self, r, tasks, task_json: str) -> None:
+        await super().apply(r, tasks, task_json)
+        pressure.record("handed_back", f"'{tasks.task_name}' on queue '{tasks.queue}' (worker {WORKER_ID} lacks it)")
+
+
+class WaitForLease(Defer):
+    """max_concurrency is full: in line in the task's waiting list (a finishing job wakes the oldest)."""
+
+    def __init__(self, raw: str, due: float, note: str, waiting_since: float):
+        super().__init__(note)
+        self.raw, self.due, self.note, self.waiting_since = raw, due, note, waiting_since
+
+    async def apply(self, r, tasks, task_json: str) -> None:
+        await _with_retries(
+            lambda _: r.eval(WAIT_FOR_LEASE_SCRIPT, 4, _processing_key(), rkey("delayed_tasks"),
+                             queueing.task_key(tasks.task_id), limit_key("waiting", tasks.task_name), task_json,
+                             self.raw, repr(self.due), self.note, _waiting_entry(self.raw), repr(self.waiting_since)),
+            "put a job in line for max_concurrency", tasks.task_id)
+
+
+class LeaveForOtherWorkers(Defer):
+    """This worker can't run it now: back on its queue for any worker (`pause`: stop taking jobs briefly)."""
+    status = "PutBack"
+
+    def __init__(self, note: str, side: str = "front", pause: float = 0.0):
+        super().__init__(note)
+        self.note, self.side, self.pause = note, side, pause
+
+    async def apply(self, r, tasks, task_json: str) -> None:
+        global _pause_popping_until
+        await _with_retries(lambda _: _put_back(r, WORKER_ID, task_json, self.note, side=self.side),
+                            "put a job back", tasks.task_id)
+        if self.pause:
+            _pause_popping_until = time.monotonic() + self.pause
+
+
+class DropStaleCopy(Defer):
+    """The job went to another worker while this one waited to start it: drop this worker's stale copy."""
+    status = "HandedOver"
+
+    async def apply(self, r, tasks, task_json: str) -> None:
+        await _with_retries(lambda _: r.lrem(_processing_key(), 1, task_json), "drop a stale job", tasks.task_id)
+        logger.warning(f"Task {tasks.task_id} ({tasks.task_name}) went to another worker while this one waited to "
+                       f"start it (this worker's heartbeat ran out, e.g. Redis was unreachable). Not running it here.")
+
+
+def _rate_turn(slot: float, rate) -> WaitInDelayedSet:
+    when = datetime.fromtimestamp(slot, timezone.utc).strftime("%H:%M:%S UTC")
+    return WaitInDelayedSet(slot, f"Waiting for its turn under rate_limit={rate}: starts at {when}.",
+                            {"rate_slot": slot})
+
+
+async def _not_here(r, tasks) -> Exception:
     """
-    This worker lacks the job's task: put the job back (through the delayed set, without
-    counting a retry) for a worker that has it. When a live worker advertises the task it comes
-    back within seconds; when none does (a rolling deploy where the web app went first), it
-    checks again less and less often. After UNKNOWN_TASK_WAIT seconds it fails normally, so it
-    can't wait forever.
+    This worker lacks the job's task. A HandBack for a worker that has it: when a live worker
+    advertises the task it comes back within seconds; when none does (a rolling deploy where the web
+    app went first), it checks again less and less often. After UNKNOWN_TASK_WAIT seconds, the
+    UnknownTaskError to fail with, so it can't wait forever.
     """
     now = clock.now()
     since = tasks.handed_back_since or now
-    limit = HAND_BACK_FOR
-    if now - since >= limit:
-        return False
-    somewhere = await queueing.worker_has_task(r, tasks.task_name)
-    if somewhere:
+    if now - since >= HAND_BACK_FOR:
+        known = ", ".join(sorted(t for t in TASKS if not t.startswith("_"))) or "none"
+        return UnknownTaskError(f"Task '{tasks.task_name}' is not registered on worker {WORKER_ID}. "
+                                f"Registered tasks: {known}")
+    changes = {"bounces": tasks.bounces + 1, "handed_back_since": since}
+    if await queueing.worker_has_task(r, tasks.task_name):
         due = now + random.uniform(0.5, 2.0)    # via the delayed set, so it doesn't bounce straight back here
         note = (f"Waiting for a worker that has task '{tasks.task_name}' (worker {WORKER_ID} serves queue "
                 f"'{tasks.queue}' but doesn't have it: a deploy in progress, or two apps sharing a queue).")
     else:
         due = now + min(30.0, 2.0 * (tasks.bounces + 1))
-        left = max(0, round(since + limit - now))
+        left = max(0, round(since + HAND_BACK_FOR - now))
         note = (f"No running worker has task '{tasks.task_name}' yet (a deploy in progress? deploy workers first "
                 f"when adding a task). It waits up to {left}s more (UNKNOWN_TASK_WAIT), then fails.")
-    await _wait_in_delayed_set(r, tasks, task_json, due, {"bounces": tasks.bounces + 1, "handed_back_since": since},
-                               note, field="note")
-    pressure.record("handed_back", f"'{tasks.task_name}' on queue '{tasks.queue}' (worker {WORKER_ID} lacks it)")
-    return True
-
+    return HandBack(due, note, changes, field="note", status="HandedBack")
 
 RATE_HOLD = 0.5                    # a rate_limit turn closer than this is waited for in place (seconds)
 _rate_go: dict[str, tuple] = {}    # task id → (when its turn said "go", gap, task name, rate_limit) until it starts
-
-
-class _HandedOver(Exception):
-    """The job went to another worker while this one waited to start it (its heartbeat ran out): don't run it."""
-
-
-class _NotYet(Exception):
-    """A rate_limit job that waited for a thread or process and lost its turn meanwhile."""
-
-    def __init__(self, slot: float, rate: str):
-        super().__init__(slot)
-        self.slot, self.rate = slot, rate
 
 
 async def _confirm_turn(r, task_id: str) -> None:
@@ -1272,9 +1335,9 @@ async def _confirm_turn(r, task_id: str) -> None:
             return
         slot = float(answer)
         if slot - now >= RATE_HOLD:
-            raise _NotYet(slot, rate)
+            raise _rate_turn(slot, rate)
         await asyncio.sleep(max(0.0, slot - now))
-    raise _NotYet(slot or clock.now(), rate)
+    raise _rate_turn(slot or clock.now(), rate)
 RATE_HOLD_TRIES = 2                # …at most this many times per pop, then the job waits in the delayed set
 LEASE_TTL = HEARTBEAT_TTL * 2      # seconds a max_concurrency lease lasts; the heartbeat renews it while the job runs
 WAIT_MAX = 30.0                    # longest fallback wait of a max_concurrency job (normally a finishing job wakes it)
@@ -1317,16 +1380,14 @@ async def _wait_in_delayed_set(r, tasks, task_json, due: float, changes: dict, n
                         "put a job back to wait", tasks.task_id)
 
 
-async def _within_limits(r, tasks, task_json, entry: dict) -> bool:
+async def _admit(r, tasks, task_json, entry: dict) -> None:
     """
-    The task's fleet-wide rate_limit and max_concurrency.
-
-    True: the job may start now (holding a lease if the task has max_concurrency).
-    False: it went back to the delayed set to wait, without using a retry.
+    The task's fleet-wide rate_limit and max_concurrency. Returns when the job may start now (holding
+    a lease if the task has max_concurrency); raises a Defer when it must wait for its turn.
     """
     gap, cap = entry.get("rate_interval"), entry.get("max_concurrency")
     if not gap and not cap:
-        return True
+        return
     task_id, name = tasks.task_id, tasks.task_name
     now = clock.now()
     slot = tasks.rate_slot
@@ -1347,11 +1408,7 @@ async def _within_limits(r, tasks, task_json, entry: dict) -> bool:
         if answer == "go":
             _rate_go[task_id] = (time.monotonic(), float(gap), name, entry.get("rate_limit"))
         if answer != "go":
-            when = datetime.fromtimestamp(slot, timezone.utc).strftime("%H:%M:%S UTC")
-            await _wait_in_delayed_set(r, tasks, task_json, slot, {"rate_slot": slot},
-                                       f"Waiting for its turn under rate_limit={entry.get('rate_limit')}: "
-                                       f"starts at {when}.")
-            return False
+            raise _rate_turn(slot, entry.get("rate_limit"))
     if cap:
         key, lease = limit_key("running", name), f"{task_id}@{uuid.uuid4().hex[:12]}"
         _leases[lease] = key          # before asking, so a lease granted just as Redis fails is still renewed
@@ -1375,18 +1432,11 @@ async def _within_limits(r, tasks, task_json, entry: dict) -> bool:
                     payload["waiting_since"] = min(now, float(created)) if created else now
                 except ValueError:
                     payload["waiting_since"] = now
-            raw = json.dumps(payload)
             # Fallback only: normally a finishing job wakes the one that waited longest.
             due = now + min(WAIT_MAX, 5 * 1.5 ** min(waits, 10)) * random.uniform(0.9, 1.1)
-            await _with_retries(
-                lambda _: r.eval(WAIT_FOR_LEASE_SCRIPT, 4, _processing_key(), rkey("delayed_tasks"),
-                                 queueing.task_key(task_id), limit_key("waiting", name), task_json, raw, repr(due),
-                                 f"Waiting: {cap} '{name}' job(s) are already running (max_concurrency={cap}). "
-                                 f"It starts when one finishes, oldest first.",
-                                 _waiting_entry(raw), repr(float(payload["waiting_since"]))),
-                "put a job in line for max_concurrency", task_id)
-            return False
-    return True
+            raise WaitForLease(json.dumps(payload), due,
+                               f"Waiting: {cap} '{name}' job(s) are already running (max_concurrency={cap}). "
+                               f"It starts when one finishes, oldest first.", float(payload["waiting_since"]))
 
 
 async def _release_lease(r, task_id: str, ctx: Optional[context.Job] = None) -> None:
@@ -1573,17 +1623,10 @@ async def _progress_writer():
 
 
 
-async def _leave_for_other_workers(r, tasks, task_json) -> None:
-    """Every IO thread is stuck in a timed-out task: put this IO job back for another worker."""
-    global _pause_popping_until
+def _all_threads_stuck() -> LeaveForOtherWorkers:
+    """Every IO thread is stuck in a timed-out task: leave IO jobs for other workers (pausing briefly)."""
     io_pool = _pools.get("io")
     names = sorted({name for _, name, _ in io_pool.stuck.values()}) if io_pool else []
-    await _with_retries(
-        lambda _: _put_back(r, WORKER_ID, task_json,
-                            f"Put back by worker {WORKER_ID}: all its IO threads are busy with timed-out or cancelled tasks.",
-                            side="back"),
-        "put a job back", tasks.task_id)
-    _pause_popping_until = time.monotonic() + 1.0
     if _say.ready("io_all_stuck", 30):
         logger.error(
             f"[IO pool] All {io_pool.size if io_pool else '?'} IO threads are still running tasks that timed out "
@@ -1591,6 +1634,8 @@ async def _leave_for_other_workers(r, tasks, task_json) -> None:
             f"({', '.join(names) or 'unknown'}); Python can't stop them. IO jobs are left for other workers until "
             f"one finishes. Give the network calls in these tasks their own timeouts, or restart this worker."
         )
+    return LeaveForOtherWorkers(f"Put back by worker {WORKER_ID}: all its IO threads are busy with timed-out or "
+                                f"cancelled tasks.", side="back", pause=1.0)
 
 
 def _pool_for(task_type: str, process_pool, thread_pool):
@@ -1763,32 +1808,21 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
             outcome = await _with_retries(write, "mark a job as started", task_id)
             if outcome == Started.STALE:
                 started_at = None
-                raise _HandedOver()
+                raise DropStaleCopy()
             if outcome == Started.CANCELLED:
                 started_at = None
                 raise JobCancelled()
             logger.info(f"Executing task {task_id} ({tasks.task_name})")
 
         try:
-            if entry is None and await _hand_back(r, tasks, task_json, task_id):
-                span.set_attribute("task.status", "HandedBack")
-                return
             if entry is None:
-                known = ", ".join(sorted(t for t in TASKS if not t.startswith("_"))) or "none"
-                raise UnknownTaskError(
-                    f"Task '{tasks.task_name}' is not registered on worker {WORKER_ID}. "
-                    f"Registered tasks: {known}"
-                )
+                raise await _not_here(r, tasks)
             if tasks.after_timeout and await r.exists(_still_running_key(task_id)):
-                await _wait_in_delayed_set(
-                    r, tasks, task_json, clock.now() + 2.0, {},
+                raise WaitInDelayedSet(
+                    clock.now() + 2.0,
                     "Waiting for its previous attempt to finish: that attempt timed out, but Python can't stop a "
                     "running thread, so its code is still running. This retry starts once it returns.")
-                span.set_attribute("task.status", "Waiting")
-                return
-            if not await _within_limits(r, tasks, task_json, entry):
-                span.set_attribute("task.status", "Waiting")
-                return
+            await _admit(r, tasks, task_json, entry)
             func = entry["handler"]
             task_type = entry.get("type", "cpu")
             args, kwargs = tasks.args, tasks.kwargs
@@ -1803,110 +1837,109 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
             else:
                 pool = _pool_for(task_type, process_pool, thread_pool)
                 if not pool.can_take:
-                    await _leave_for_other_workers(r, tasks, task_json)
-                    span.set_attribute("task.status", "PutBack")
-                    return
+                    raise _all_threads_stuck()
                 execute = pool.execute(func, args, kwargs, timeout, started, job=ctx)
-            result = await _stoppable(execute, ctx)
+            try:
+                result = await _stoppable(execute, ctx)
+            except PoolBroken as e:     # not the job's fault: leave it for a healthy worker (this one is stopping)
+                logger.error(f"Task {task_id} couldn't run: {str(e).rstrip('.')}. Putting it back on its queue.")
+                raise LeaveForOtherWorkers(f"Put back: worker {WORKER_ID} couldn't run CPU tasks.") from e
+
+        except Defer as d:
+            await d.apply(r, tasks, task_json)
+            span.set_attribute("task.status", d.status)
+            return
 
         except JobCancelled:
             await _record_cancelled(r, tasks, task_json, started_at)
             span.set_attribute("task.status", "Cancelled")
             return
 
-        except _HandedOver:
-            # Its copy here is stale: drop it from this worker's list (another worker holds the live one).
-            await _with_retries(lambda _: r.lrem(_processing_key(), 1, task_json), "drop a stale job", task_id)
-            logger.warning(f"Task {task_id} ({tasks.task_name}) went to another worker while this one waited to start "
-                           f"it (this worker's heartbeat ran out, e.g. Redis was unreachable). Not running it here.")
-            span.set_attribute("task.status", "HandedOver")
-            return
-
-        except _NotYet as e:
-            when = datetime.fromtimestamp(e.slot, timezone.utc).strftime("%H:%M:%S UTC")
-            await _wait_in_delayed_set(r, tasks, task_json, e.slot, {"rate_slot": e.slot},
-                                       f"Waiting for its turn under rate_limit={e.rate}: starts at {when}.")
-            span.set_attribute("task.status", "Waiting")
-            return
-
-        except PoolBroken as e:
-            # Not the job's fault: leave it for a healthy worker. This worker is stopping.
-            logger.error(f"Task {task_id} couldn't run: {e}. Putting it back on its queue.")
-            await _with_retries(lambda _: _put_back(r, WORKER_ID, task_json,
-                                                    f"Put back: worker {WORKER_ID} couldn't run CPU tasks."),
-                                "put a job back", task_id)
-            return
         except Exception as e:
             if isinstance(e, TaskTimeoutError):
-                # Invalidate this attempt: only the retry's result (new token) is accepted.
-                new_token = int(await _with_retries(
-                    lambda _: r.eval(TIMEOUT_FENCE_SCRIPT, 1, rkey(f"fence:{task_id}"), str(tasks.fence_token)),
-                    "record a timeout", task_id))
-                if new_token >= 0:
-                    tasks.fence_token = new_token
-                running = getattr(_jobs.get(task_id), "left_running", None)
-                if running is not None and not running.done():
-                    # Its code is still running (an IO thread, or an async task that ignored the cancel):
-                    # the retry waits until it stops, so two copies never run at once.
-                    await _mark_still_running(r, task_id, running, timeout)
-                    tasks.after_timeout = True
+                await _timed_out(r, tasks, timeout)
             error = queueing.error_text(e)
             span.set_status(trace.StatusCode.ERROR, error[:1000])
             span.record_exception(e)
-            permanent = context.is_permanent(e)
-            outcome = await _record_failure(r, tasks, task_json, task_id, error, max_retries, permanent)
-            span.set_attribute("task.status", outcome)
-            if outcome == "Discarded":
-                span.set_attribute("task.discard_reason", "no_longer_held")
+            _trace_status(span, await _record_failure(r, tasks, task_json, task_id, error, max_retries,
+                                                      context.is_permanent(e)))
             return
 
-        _finishing.add(task_id)
-        await _flush_progress_of(task_id)       # the last progress() before it returned isn't lost
-        encoded, dropped = _storable_result(result)
-        if tasks.workflow:
-            # Kept with the job, so the leader's sweep can pass it on if this worker stops before
-            # telling the workflow.
-            wf_result = workflows.result_json(result)
-            if not settings.MAX_RESULT_BYTES or len(wf_result) <= settings.MAX_RESULT_BYTES:
-                await _with_retries(lambda _: r.hset(queueing.task_key(task_id), "wf_result", wf_result),
-                                    "keep a workflow step's result", task_id)
-        finished_at = clock.now()
-        duration_ms = round((finished_at - (started_at or finished_at)) * 1000, 1)
+        _trace_status(span, await _record_success(r, tasks, task_json, result, started_at))
 
-        async def save(attempt):
-            return Recorded(int(await r.eval(
-                COMPLETE_SCRIPT, 7,
-                _processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id),
-                rkey(f"worker:{WORKER_ID}"), rkey("stats:completed"), queueing.FINISHED_KEY, cancel_key(task_id),
-                task_json, str(tasks.fence_token), "1" if attempt else "0", task_id, encoded,
-                repr(finished_at), repr(duration_ms), dropped, int(settings.RESULT_TTL), *queueing.keep_args(),
-                tasks.attempt,
-            )))
 
-        saved = await _with_retries(save, "save a result", task_id)
-        if saved == Recorded.STALE:
-            span.set_attribute("task.status", "Discarded")
-            span.set_attribute("task.discard_reason", "no_longer_held")
-            logger.warning(f"Task {task_id}: result ignored. This attempt no longer holds the job (it was handed "
-                           f"to another worker or dead-lettered while this one ran).")
-            return
+def _trace_status(span, status: str) -> None:
+    span.set_attribute("task.status", status)
+    if status == "Discarded":
+        span.set_attribute("task.discard_reason", "no_longer_held")
 
-        span.set_attribute("task.status", "Success")
-        logger.info(f"Task {task_id} completed successfully.")
-        if tasks.workflow:
-            await _workflow_step(r, tasks, "ok", result)
-        if dropped:
-            logger.warning(f"Task {task_id} succeeded but its result wasn't stored: {dropped}")
-        # Webhook delivery is a queued job, so it gets retries.
-        if tasks.on_success_url:
-            webhook = queueing.new_payload(
-                "_deliver_webhook",
-                [tasks.on_success_url, task_id, tasks.task_name, encoded] + ([dropped] if dropped else []),
-                queue=tasks.queue,   # a worker serving this queue certainly has the built-in task
-            )
-            await _with_retries(lambda _: queueing.enqueue(r, webhook, max_bytes=0, oom_ok=True),
-                                "queue a webhook", task_id)
-            logger.info(f"Enqueued webhook delivery for task {task_id} → {tasks.on_success_url}")
+
+async def _timed_out(r, tasks, timeout: float) -> None:
+    """
+    After a timeout: invalidate this attempt (only the retry's outcome is accepted), and if its code
+    is still running (an IO thread, or an async task that ignored the cancel), make the retry wait
+    until it stops, so two copies never run at once.
+    """
+    task_id = tasks.task_id
+    new_token = int(await _with_retries(
+        lambda _: r.eval(TIMEOUT_FENCE_SCRIPT, 1, rkey(f"fence:{task_id}"), str(tasks.fence_token)),
+        "record a timeout", task_id))
+    if new_token >= 0:
+        tasks.fence_token = new_token
+    running = getattr(_jobs.get(task_id), "left_running", None)
+    if running is not None and not running.done():
+        await _mark_still_running(r, task_id, running, timeout)
+        tasks.after_timeout = True
+
+
+async def _record_success(r, tasks, task_json: str, result, started_at: Optional[float]) -> str:
+    """Save a successful attempt's result: "Success", or "Discarded" when it no longer holds the job."""
+    task_id = tasks.task_id
+    _finishing.add(task_id)
+    await _flush_progress_of(task_id)       # the last progress() before it returned isn't lost
+    encoded, dropped = _storable_result(result)
+    if tasks.workflow:
+        # Kept with the job, so the leader's sweep can pass it on if this worker stops before
+        # telling the workflow.
+        wf_result = workflows.result_json(result)
+        if not settings.MAX_RESULT_BYTES or len(wf_result) <= settings.MAX_RESULT_BYTES:
+            await _with_retries(lambda _: r.hset(queueing.task_key(task_id), "wf_result", wf_result),
+                                "keep a workflow step's result", task_id)
+    finished_at = clock.now()
+    duration_ms = round((finished_at - (started_at or finished_at)) * 1000, 1)
+
+    async def save(attempt):
+        return Recorded(int(await r.eval(
+            COMPLETE_SCRIPT, 7,
+            _processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id),
+            rkey(f"worker:{WORKER_ID}"), rkey("stats:completed"), queueing.FINISHED_KEY, cancel_key(task_id),
+            task_json, str(tasks.fence_token), "1" if attempt else "0", task_id, encoded,
+            repr(finished_at), repr(duration_ms), dropped, int(settings.RESULT_TTL), *queueing.keep_args(),
+            tasks.attempt,
+        )))
+
+    saved = await _with_retries(save, "save a result", task_id)
+    if saved == Recorded.STALE:
+        logger.warning(f"Task {task_id}: result ignored. This attempt no longer holds the job (it was handed "
+                       f"to another worker or dead-lettered while this one ran).")
+        return "Discarded"
+
+    logger.info(f"Task {task_id} completed successfully.")
+    if tasks.workflow:
+        await _workflow_step(r, tasks, "ok", result)
+    if dropped:
+        logger.warning(f"Task {task_id} succeeded but its result wasn't stored: {dropped}")
+    # Webhook delivery is a queued job, so it gets retries.
+    if tasks.on_success_url:
+        webhook = queueing.new_payload(
+            "_deliver_webhook",
+            [tasks.on_success_url, task_id, tasks.task_name, encoded] + ([dropped] if dropped else []),
+            queue=tasks.queue,   # a worker serving this queue certainly has the built-in task
+        )
+        await _with_retries(lambda _: queueing.enqueue(r, webhook, max_bytes=0, oom_ok=True),
+                            "queue a webhook", task_id)
+        logger.info(f"Enqueued webhook delivery for task {task_id} → {tasks.on_success_url}")
+    return "Success"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
