@@ -93,7 +93,7 @@ All times that machines compare (heartbeats, when a scheduled job is due, cron t
 ## Cancelling and pausing
 
 - Cancelling a **waiting** job is immediate and certain: it won't run.
-- Cancelling a **running** job stops it within about a second, and it ends **Cancelled** even if its code ran to the end meanwhile (an IO thread, an async task that ignored the cancel): whatever it returned is ignored and it isn't retried. Only a job that finished before its worker saw the request ends Success. `app.cancel()` says which case it was: `"cancelled"` (it was waiting), `"stopping"` (it was running), or `False`.
+- Cancelling a **running** job stops it within about a second, and it ends **Cancelled** even if its code ran to the end meanwhile (an IO thread, an async task that ignored the cancel, or code that simply finished before its worker saw the request): whatever it returned is discarded and it isn't retried. The one exception: if its code *failed* and it had no retries left, it's a dead letter with its error, so the error isn't lost. `app.cancel()` says which case it was: `"cancelled"` (it was waiting), `"stopping"` (it was running, so it never ends Success), or `False` (it had already finished).
 - A job that was cancelled while a worker had it (or whose worker died) **never starts again**: the request is checked right before every start, and kept (up to a week) until the job is cancelled. A request that comes too late to stop a run ends with that run: replaying the job, or queueing a new job with the same id, runs normally.
 - **Pausing a queue** takes effect at once for new jobs; running jobs finish. Cron runs of its tasks are skipped while it's paused.
 

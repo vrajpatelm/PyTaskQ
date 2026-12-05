@@ -606,6 +606,12 @@ async def _record_success(r, tasks, task_json: str, result, started_at: Optional
         logger.warning(f"Task {task_id}: result ignored. This attempt no longer holds the job (it was handed "
                        f"to another worker or dead-lettered while this one ran).")
         return "Discarded"
+    if saved == Recorded.CANCELLED:
+        logger.info(f"Task {task_id} ({tasks.task_name}) cancelled while running: its code finished before it was "
+                    f"stopped, so its result was discarded.")
+        if tasks.workflow:
+            await _workflow_step(r, tasks, "cancelled", error="cancelled")
+        return "Cancelled"
 
     logger.info(f"Task {task_id} completed successfully.")
     if tasks.workflow:

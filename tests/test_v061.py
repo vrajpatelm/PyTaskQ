@@ -32,12 +32,12 @@ def _cancelled_while_running(r, task_id, fail=False):
     return job
 
 
-async def test_a_success_clears_the_cancel_request(env):
+async def test_a_job_that_finishes_after_a_cancel_ends_cancelled_and_clears_the_request(env):
     r = env
     tasks = {"job": {"handler": _cancelled_while_running(r, "c1"), "type": "async", "max_retries": 0}}
     await queueing.enqueue(r, queueing.new_payload("job", task_id="c1"))
     await run_one(r, tasks)
-    assert await r.hget("task:c1", "status") == "Success"
+    assert await r.hget("task:c1", "status") == "Cancelled", "cancelled while it ran: never Success"
     assert not await r.exists("cancel:c1")
 
 

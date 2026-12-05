@@ -221,3 +221,26 @@ async def test_a_sweep_never_chases_jobs_a_live_worker_takes_meanwhile(env):
     assert await r.hget("task:j2", "status") != "DeadLetter"
     assert await r.llen(worker.conf.processing_key("busy-w")) == 1, "the job it took again is left to it"
     assert raw
+
+
+# ── cancel() said "stopping": the job ends Cancelled, even if its code got to the end first ──
+
+async def test_a_job_cancelled_while_running_ends_cancelled_even_if_its_code_finishes_first(env):
+    """The cancel request arrives mid-run; the code returns before the worker's next look for requests."""
+    r = env
+    answers = []
+
+    def finishes_quickly(n):
+        loop = asyncio.run_coroutine_threadsafe(queueing.cancel(r, "c-race"), main_loop)
+        answers.append(loop.result(5))
+        return n * 2
+
+    main_loop = asyncio.get_running_loop()
+    raw = await queue_and_pop(r, queueing.new_payload("work", [21], task_id="c-race"))
+    await handle(r, raw, {"work": {"handler": finishes_quickly, "type": "io", "max_retries": 0}})
+    assert answers == [(True, queueing.STOPPING)], "it was running: cancel() answered stopping"
+    meta = await r.hgetall("task:c-race")
+    assert meta["status"] == "Cancelled", "cancel() said stopping: it never ends Success"
+    assert "result" not in meta and "discarded" in meta["note"]
+    assert not await r.exists("cancel:c-race"), "the request is used up"
+    assert await r.llen(worker.conf.processing_key()) == 0

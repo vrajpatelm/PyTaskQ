@@ -598,7 +598,7 @@ async def test_7b_rate_limit_reserves_one_start_time_per_job(env):
         for _ in range(3):
             await run_one(r, tasks)
     assert await r.hget("task:c0", "status") == "Success"
-    t0 = float(await r.get(worker.admission.limit_key("started", "call")))      # Redis's clock, when c0 started
+    t0 = await _last_start(r, "call")      # Redis's clock, when c0 started
     slots = sorted(score for _, score in await r.zrange("delayed_tasks", 0, -1, withscores=True))
     assert slots == pytest.approx([t0 + 0.5, t0 + 1.0], abs=0.01), "evenly spread, reserved once"
     assert "Waiting for its turn under rate_limit=2/s" in await r.hget("task:c1", "waiting_for")
@@ -610,7 +610,12 @@ async def test_7b_rate_limit_reserves_one_start_time_per_job(env):
     assert await r.hget("task:c1", "status") == "Success"
     turns = dict(await r.zrange(worker.admission.limit_key("turns", "call"), 0, -1, withscores=True))
     assert turns["c1"] >= slots[0] and turns["c2"] == pytest.approx(t0 + 1.0, abs=0.01)
-    assert float(await r.get(worker.admission.limit_key("started", "call"))) == turns["c1"], "c1's start is the latest"
+    assert await _last_start(r, "call") == turns["c1"], "c1's start is the latest"
+
+
+async def _last_start(r, name):
+    """When the task's latest start was (the key holds "<time> <task id>")."""
+    return float((await r.get(worker.admission.limit_key("started", name))).split()[0])
 
 
 async def test_7b_a_retry_takes_a_new_turn(env):
@@ -622,7 +627,7 @@ async def test_7b_a_retry_takes_a_new_turn(env):
     await queueing.enqueue(r, payload)
     await run_one(r, tasks)
     assert await r.hget("task:c0", "status") == "RetryScheduled"
-    assert float(await r.get(worker.admission.limit_key("started", "call"))) == pytest.approx(time.time(), abs=2),         "it started on its turn"
+    assert await _last_start(r, "call") == pytest.approx(time.time(), abs=2),         "it started on its turn"
     retry = json.loads((await r.zrange("delayed_tasks", 0, -1))[0])
     assert retry["rate_slot"] is None and retry["waits"] == 0
 

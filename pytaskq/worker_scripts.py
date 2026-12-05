@@ -13,6 +13,7 @@ class Recorded(IntEnum):
     STALE = 0           # this attempt no longer holds the job: nothing written
     OK = 1
     TRIMMED = 2         # FAIL_SCRIPT only: recorded, and the oldest dead letters were dropped (DLQ_LIMIT)
+    CANCELLED = 3       # COMPLETE_SCRIPT only: a cancel request was waiting, so it was recorded as Cancelled
 
 
 class PutBack(IntEnum):
@@ -159,7 +160,8 @@ return 0
 #       [, the job's cancel request: deleted]
 # ARGV: payload, my fence token, strict (1 = a retry after a lost reply), task id, result,
 #       finished_at, duration_ms, result_dropped, result TTL, jobs kept, task-key prefix [, attempt id]
-# Returns 1 saved, 0 stale attempt (it no longer holds the job), -1 already saved by this attempt;
+# Returns 1 saved, 3 cancelled (a cancel request was waiting: recorded as Cancelled, result discarded),
+# 0 stale attempt (it no longer holds the job), -1 already saved by this attempt;
 # a PYTASKQ_WRONGTYPE error (nothing written) when a key holds another type.
 COMPLETE_SCRIPT = queueing.KEEP_LUA + queueing.TYPE_LUA + REBUILD_LUA + OWNER_LUA + """
 local bad = pytaskq_need(KEYS[1], 'list') or pytaskq_need(KEYS[3], 'hash') or pytaskq_need(KEYS[6], 'zset')
@@ -172,6 +174,20 @@ if owner == 'stale' then
     return 0
 end
 pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[6])
+local by = KEYS[7] and redis.call('GET', KEYS[7])
+if by then
+    -- cancel() answered "stopping" while it ran: it ends Cancelled, even though its code got to the end
+    redis.call('HSET', KEYS[3], 'task_id', ARGV[4], 'status', 'Cancelled', 'finished_at', ARGV[6],
+               'duration_ms', ARGV[7], 'error', '', 'cancelled_by', by,
+               'note', 'Cancelled while running. Its code finished before its worker stopped it; the result was discarded.')
+    redis.call('HDEL', KEYS[3], 'result', 'result_dropped', 'wf_result')
+    if attempt ~= '' then redis.call('HSET', KEYS[3], 'outcome_of', attempt) end
+    redis.call('EXPIRE', KEYS[3], tonumber(ARGV[9]))
+    pytaskq_keep(KEYS[6], ARGV[4], ARGV[6], tonumber(ARGV[10]), ARGV[11])
+    redis.call('DEL', KEYS[7])
+    redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
+    return 3
+end
 redis.call('HSET', KEYS[3], 'task_id', ARGV[4], 'status', 'Success', 'result', ARGV[5],
            'finished_at', ARGV[6], 'duration_ms', ARGV[7], 'error', '')
 if attempt ~= '' then redis.call('HSET', KEYS[3], 'outcome_of', attempt) end
@@ -422,7 +438,10 @@ if not now then
     now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 2 * gap - 1)
-local last_start = tonumber(redis.call('GET', KEYS[2]) or '0')
+-- The latest start: "<time> <task id>" (older versions wrote only the time).
+local latest_start = redis.call('GET', KEYS[2]) or '0'
+local last_start = tonumber(string.match(latest_start, '^(%S+)')) or 0
+local last_id = string.match(latest_start, '^%S+ (.+)$')
 local mine = tonumber(ARGV[4] ~= '' and ARGV[4] or redis.call('ZSCORE', KEYS[1], ARGV[3]) or '')
 local ttl = math.ceil(3 * gap * 1000) + 60000
 local early = math.min(0.05, gap / 2)       -- a reserved turn this close counts as due (the gap still holds)
@@ -431,15 +450,13 @@ if mine and mine > now + early then
     mine = nil                                              -- its turn is gone: a new one below
 end
 local function start()
-    redis.call('SET', KEYS[2], string.format('%.6f', now), 'PX', ttl)
+    redis.call('SET', KEYS[2], string.format('%.6f', now) .. ' ' .. ARGV[3], 'PX', ttl)
     redis.call('ZADD', KEYS[1], now, ARGV[3])
     redis.call('PEXPIRE', KEYS[1], ttl)
     return 'go'
 end
-if ARGV[5] == 'confirm' then
-    local own = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[3]) or '')
-    if own and math.abs(own - last_start) < 0.00001 then return start() end
-end
+-- Confirming a "go" that was the latest start (by id: another job's turn can share its time): start now.
+if ARGV[5] == 'confirm' and last_id == ARGV[3] then return start() end
 if mine and now >= last_start + gap * 0.999 then return start() end
 if mine and mine >= now - math.max(gap, 1.0) then
     local at = last_start + gap

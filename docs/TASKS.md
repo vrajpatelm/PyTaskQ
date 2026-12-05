@@ -120,7 +120,7 @@ await app.cancel(job_id)      # "cancelled", "stopping" or False
 | The job is… | What happens | `app.cancel()` returns |
 |---|---|---|
 | Waiting (queued, scheduled, waiting for a retry) | Removed at once. Status `Cancelled`. | `"cancelled"` |
-| Running | Its worker stops it within about a second, then its status is `Cancelled` and it isn't retried, even if its code ran to the end meanwhile (its result is ignored). | `"stopping"` |
+| Running | Its worker stops it within about a second, then its status is `Cancelled` and it isn't retried, even if its code ran to the end meanwhile (its result is discarded). If its code failed with no retries left, it's a dead letter instead, keeping its error. | `"stopping"` |
 | Finished | Nothing (`409` from the API). | `False` |
 
 Both strings are truthy, so `if await app.cancel(id):` works as before.
