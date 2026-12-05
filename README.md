@@ -254,6 +254,7 @@ mypy                         # type check
 
 cd frontend && npm ci
 npm run build                # builds the dashboard into pytaskq/static/ (not committed; needed once)
+npm run lint                 # Oxlint with Cloudflare's preset (Node.js 22.18+)
 npm run dev                  # dashboard with hot reload; talks to `pytaskq dashboard` on :8000
 ```
 

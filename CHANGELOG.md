@@ -2,6 +2,11 @@
 
 All notable changes to PyTaskQ. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+- Dashboard: lints with Cloudflare's Oxlint preset (`@cloudflare/oxlint-config`, type-aware). Every button now has an explicit type, so none can submit a form by accident; the task-name filter sorts alphabetically (apple before Banana). Contributors need Node.js 22.18 or later for `npm run lint`.
+
 ## 0.7.1 — 2026-11-29
 
 Fixes what a code review of 0.7.0 found: a worker that only looked dead could still overwrite a dead-lettered job, and a few slow leaks. Turns off the API schema in production. No settings or data change.

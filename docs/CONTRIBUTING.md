@@ -22,6 +22,11 @@ Thank you for your interest in contributing to this project! Please review the g
     ```powershell
     cd frontend; npm ci; npm run build      # writes pytaskq/static/
     ```
+    Lint it before a PR that touches `frontend/` (CI runs the same command). It needs Node.js 22.18 or later, which can read the `oxlint.config.ts` file:
+    ```powershell
+    cd frontend; npm run lint               # Oxlint with Cloudflare's preset, type-aware
+    ```
+    The rules come from `@cloudflare/oxlint-config`; `frontend/oxlint.config.ts` adds the dashboard's own settings, and any rule kept off says why there.
 6.  **Checks on every commit**:
     ```powershell
     pre-commit install          # ruff, mypy, whitespace and YAML/TOML checks before each commit
