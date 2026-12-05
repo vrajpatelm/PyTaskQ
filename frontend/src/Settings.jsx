@@ -20,7 +20,7 @@ function Section({ title, description, children, actions }) {
 }
 
 function inDays(ts) {
-  const d = Math.max(0, Math.round((ts - Date.now() / 1000) / 86400));
+  const d = Math.max(0, Math.round((ts - Date.now() / 1000) / 86_400));
   return d === 0 ? 'today' : d === 1 ? 'in 1 day' : `in ${d} days`;
 }
 
@@ -192,7 +192,7 @@ function PerformanceSection() {
       .then(d => { if (alive) { setReport(d); setError(''); } })
       .catch(e => { if (alive) { setError(e.message); } });
     load();
-    const iv = setInterval(load, 10000);
+    const iv = setInterval(load, 10_000);
     return () => { alive = false; clearInterval(iv); };
   }, []);
 

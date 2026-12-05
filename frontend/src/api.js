@@ -64,16 +64,16 @@ export function timeAgo(ts) {
   if (s < 5) { return 'just now'; }
   if (s < 60) { return `${Math.floor(s)}s ago`; }
   if (s < 3600) { return `${Math.floor(s / 60)}m ago`; }
-  if (s < 86400) { return `${Math.floor(s / 3600)}h ago`; }
-  return `${Math.floor(s / 86400)}d ago`;
+  if (s < 86_400) { return `${Math.floor(s / 3600)}h ago`; }
+  return `${Math.floor(s / 86_400)}d ago`;
 }
 
 export function formatDuration(ms) {
   if (ms === undefined || ms === null || ms === '') { return '—'; }
   const n = Number(ms);
   if (n < 1000) { return `${Math.round(n)} ms`; }
-  if (n < 60000) { return `${(n / 1000).toFixed(1)} s`; }
-  return `${Math.floor(n / 60000)}m ${Math.round((n % 60000) / 1000)}s`;
+  if (n < 60_000) { return `${(n / 1000).toFixed(1)} s`; }
+  return `${Math.floor(n / 60_000)}m ${Math.round((n % 60_000) / 1000)}s`;
 }
 
 export function formatClock(ts) {

@@ -13,7 +13,6 @@ export default defineConfig({
     'react/button-has-type': 'off',
     'typescript/no-misused-promises': 'off',
     'unicorn/catch-error-name': 'off',
-    'unicorn/numeric-separators-style': 'off',
     'typescript/no-floating-promises': 'off',
     'typescript/use-unknown-in-catch-callback-variable': 'off',
     'unicorn/prefer-at': 'off',
