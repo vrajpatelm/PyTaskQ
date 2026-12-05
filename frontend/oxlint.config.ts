@@ -12,7 +12,6 @@ export default defineConfig({
     // Temporarily off while migrating to the preset: each gets its own commit (fixed, or kept off with a reason).
     'typescript/no-misused-promises': 'off',
     'unicorn/catch-error-name': 'off',
-    'typescript/no-floating-promises': 'off',
     'typescript/use-unknown-in-catch-callback-variable': 'off',
   },
 });

@@ -191,7 +191,7 @@ function PerformanceSection() {
     const load = () => api('/system/performance')
       .then(d => { if (alive) { setReport(d); setError(''); } })
       .catch(e => { if (alive) { setError(e.message); } });
-    load();
+    void load();
     const iv = setInterval(load, 10_000);
     return () => { alive = false; clearInterval(iv); };
   }, []);
@@ -313,7 +313,7 @@ function TeamSection({ me, notify }) {
                       )}
                       {!self && (confirmDelete === u.username ? (
                         <>
-                          <button type="button" className="btn btn-danger btn-sm" onClick={() => { setConfirmDelete(null); act(() => api(`/auth/users/${u.username}`, { method: 'DELETE' }), `${u.username} was removed.`); }}>Remove {u.username}</button>
+                          <button type="button" className="btn btn-danger btn-sm" onClick={() => { setConfirmDelete(null); void act(() => api(`/auth/users/${u.username}`, { method: 'DELETE' }), `${u.username} was removed.`); }}>Remove {u.username}</button>
                           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmDelete(null)}>Keep</button>
                         </>
                       ) : (

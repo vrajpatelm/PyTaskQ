@@ -579,10 +579,10 @@ function WorkflowDetail({ id, onClose, onOpenJob, notify, canOperate, refreshKey
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => api(`/workflows/${encodeURIComponent(id)}`).then(setWf).catch(e => notify('error', e.message)),
     [id, notify]);
-  useEffect(() => { load(); }, [load, refreshKey]);
+  useEffect(() => { void load(); }, [load, refreshKey]);
   const act = async (path, done) => {
     setBusy(true);
-    try { const res = await api(path, { method: 'POST' }); notify('success', done(res)); load(); }
+    try { const res = await api(path, { method: 'POST' }); notify('success', done(res)); void load(); }
     catch (e) { notify('error', e.message); }
     finally { setBusy(false); }
   };
@@ -678,7 +678,7 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
 
   return (
     <div className="panel">
-      <form className="history-form" onSubmit={e => { e.preventDefault(); run(); }}>
+      <form className="history-form" onSubmit={e => { e.preventDefault(); void run(); }}>
         <label className="lookup history-q">
           <Search size={14} />
           <input value={form.q} onChange={set('q')} placeholder="Text in the ID, arguments, result or error"
@@ -965,7 +965,7 @@ function DeadLettersView({ items, notify, onOpen, canOperate }) {
           </button>
           {confirmPurge ? (
             <>
-              <button type="button" className="btn btn-danger btn-sm" onClick={() => { setConfirmPurge(false); act('/dlq/purge_all', () => 'Dead letters deleted.'); }}>
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => { setConfirmPurge(false); void act('/dlq/purge_all', () => 'Dead letters deleted.'); }}>
                 Delete {items.length}
               </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(false)}>Keep them</button>
