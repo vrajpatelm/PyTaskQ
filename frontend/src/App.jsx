@@ -958,7 +958,7 @@ function DeadLettersView({ items, notify, onOpen, canOperate }) {
   return (
     <div className="panel">
       <div className="toolbar">
-        <p className="muted small">These jobs failed every retry. Fix the cause, then replay them. Entries marked “(invalid job)” weren't valid jobs at all; they're kept so you can see what was sent.</p>
+        <p className="muted small">These jobs failed every retry. Fix the cause, then replay them. Entries marked “(invalid job)” weren’t valid jobs at all; they’re kept so you can see what was sent.</p>
         {canOperate && <div className="toolbar-right">
           <button className="btn btn-secondary btn-sm" onClick={() => act('/dlq/retry_all', r => `Replaying ${r.retried} job${r.retried === 1 ? '' : 's'}.`)}>
             <RotateCcw size={14} /> Replay all
