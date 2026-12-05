@@ -61,8 +61,12 @@ async def test_a_burst_with_a_killed_worker_loses_and_double_counts_nothing(flee
     start(app=APP, name="other", io=IO, env=fast)
     victim = start(app=APP, name="victim", io=IO, env=fast)
 
+    # Queue the whole burst while the queue is paused: on a loaded machine queuing one by one is slower than
+    # three workers drain it, and there would be no "mid-burst" left to kill the victim in.
+    await queueing.pause_queue(r, "default")
     kinds = await _queue_all(r)
     assert len(kinds) == OK + FLAKY + BAD + CANCELLED
+    await queueing.resume_queue(r, "default")
 
     async def busy_victim():
         done = int(await r.get(rkey("stats:completed")) or 0)
