@@ -136,7 +136,7 @@ function TokensSection({ me, notify }) {
                       <form className="rename" onSubmit={rename}>
                         <input value={editing.name} autoFocus maxLength={60} aria-label="New token name"
                           onChange={e => setEditing({ ...editing, name: e.target.value })}
-                          onKeyDown={e => { if (e.key === 'Escape') setEditing(null); }} />
+                          onKeyDown={e => { if (e.key === 'Escape') { setEditing(null); } }} />
                         <button className="btn btn-secondary btn-sm" disabled={!editing.name.trim()}>Save</button>
                         <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditing(null)}>Cancel</button>
                       </form>
@@ -190,7 +190,7 @@ function PerformanceSection() {
     let alive = true;
     const load = () => api('/system/performance')
       .then(d => { if (alive) { setReport(d); setError(''); } })
-      .catch(e => { if (alive) setError(e.message); });
+      .catch(e => { if (alive) { setError(e.message); } });
     load();
     const iv = setInterval(load, 10000);
     return () => { alive = false; clearInterval(iv); };
@@ -266,7 +266,7 @@ function TeamSection({ me, notify }) {
   useEffect(() => { load(); }, [load]);
 
   const act = async (fn, okMsg) => {
-    try { await fn(); if (okMsg) notify('success', okMsg); load(); }
+    try { await fn(); if (okMsg) { notify('success', okMsg); } load(); }
     catch (err) { notify('error', err.message); }
   };
 

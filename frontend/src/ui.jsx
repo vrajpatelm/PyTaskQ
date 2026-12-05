@@ -33,6 +33,6 @@ export function ThemeButton({ theme, setTheme }) {
 }
 
 export function FormError({ message }) {
-  if (!message) return null;
+  if (!message) { return null; }
   return <div className="notice notice-error" role="alert">{message}</div>;
 }

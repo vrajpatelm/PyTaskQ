@@ -44,7 +44,7 @@ function StatusBadge({ status }) {
 
 // A running job's own report of how far it got (pytaskq.progress()).
 function JobProgress({ t, wide }) {
-  if (t.status !== 'Processing' || t.progress === undefined || t.progress === null || t.progress === '') return null;
+  if (t.status !== 'Processing' || t.progress === undefined || t.progress === null || t.progress === '') { return null; }
   const pct = Math.max(0, Math.min(100, Number(t.progress) || 0));
   return (
     <div className={`job-progress ${wide ? 'wide' : ''}`} title={t.progress_message || `${pct}%`}>
@@ -57,8 +57,8 @@ function JobProgress({ t, wide }) {
 }
 
 function TypeIcon({ type }) {
-  if (type === 'cpu') return <Cpu size={14} aria-label="CPU task" />;
-  if (type === 'async') return <Waves size={14} aria-label="Async task" />;
+  if (type === 'cpu') { return <Cpu size={14} aria-label="CPU task" />; }
+  if (type === 'async') { return <Waves size={14} aria-label="Async task" />; }
   return <Zap size={14} aria-label="I/O task" />;
 }
 
@@ -211,18 +211,18 @@ function groupRuns(tasks) {
   const out = [];
   for (const t of tasks) {
     const last = out[out.length - 1];
-    if (last && last.task_name === t.task_name && last.status === t.status) last.items.push(t);
-    else out.push({ task_name: t.task_name, status: t.status, items: [t] });
+    if (last && last.task_name === t.task_name && last.status === t.status) { last.items.push(t); }
+    else { out.push({ task_name: t.task_name, status: t.status, items: [t] }); }
   }
   // Key by the oldest job: new arrivals join at the top without closing an open group
-  for (const g of out) g.key = g.items[g.items.length - 1].task_id;
+  for (const g of out) { g.key = g.items[g.items.length - 1].task_id; }
   return out;
 }
 
 function JobRow({ t, onOpen, nested }) {
   return (
     <tr className={nested ? 'nested' : undefined} onClick={() => onOpen(t.task_id)} tabIndex={0}
-      onKeyDown={e => { if (e.key === 'Enter') onOpen(t.task_id); }}>
+      onKeyDown={e => { if (e.key === 'Enter') { onOpen(t.task_id); } }}>
       <td><StatusBadge status={t.status} /></td>
       <td>
         <div className="task-name">{t.task_name}</div>
@@ -281,13 +281,13 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
   // Hold the list still while you're reading it: pointer over it, scrolled
   // down into it, or paused. Held rows still update their status in place.
   const hold = () => setFrozen(f => f ?? tasks);
-  const release = (still) => { if (!still) setFrozen(null); };
+  const release = (still) => { if (!still) { setFrozen(null); } };
   useEffect(() => {
     const onScroll = () => {
       const down = (tableRef.current?.getBoundingClientRect().top ?? 0) < 0;
       setScrolled(down);
-      if (down) setFrozen(f => f ?? tasks);
-      else if (!paused && !hovering) setFrozen(null);
+      if (down) { setFrozen(f => f ?? tasks); }
+      else if (!paused && !hovering) { setFrozen(null); }
     };
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
@@ -295,7 +295,7 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
   const held = frozen !== null;
 
   const shown = useMemo(() => {
-    if (!frozen) return tasks;
+    if (!frozen) { return tasks; }
     const latest = new Map(tasks.map(t => [t.task_id, t]));
     return frozen.map(t => latest.get(t.task_id) || t);
   }, [frozen, tasks]);
@@ -314,7 +314,7 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
   const groups = useMemo(() => groupRuns(shown), [shown]);
   const toggleGroup = key => setOpenGroups(s => {
     const n = new Set(s);
-    if (n.has(key)) n.delete(key); else n.add(key);
+    if (n.has(key)) { n.delete(key); } else { n.add(key); }
     return n;
   });
 
@@ -340,7 +340,7 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
             <option value="">All tasks</option>
             {taskNames.map(n => <option key={n} value={n}>{n}</option>)}
           </select>
-          <form className="lookup" onSubmit={e => { e.preventDefault(); if (lookup.trim()) onOpen(lookup.trim()); }}>
+          <form className="lookup" onSubmit={e => { e.preventDefault(); if (lookup.trim()) { onOpen(lookup.trim()); } }}>
             <Search size={14} />
             <input value={lookup} onChange={e => setLookup(e.target.value)} placeholder="Find a job by ID" aria-label="Find a job by ID" />
           </form>
@@ -418,7 +418,7 @@ function TaskDrawer({ taskId, onClose, notify, refreshKey, canOperate }) {
 
   useEffect(() => { load(); }, [load, refreshKey]);
   useEffect(() => {
-    const onKey = e => { if (e.key === 'Escape') onClose(); };
+    const onKey = e => { if (e.key === 'Escape') { onClose(); } };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
@@ -508,11 +508,11 @@ function WorkflowsView({ onOpen, notify, canOperate, refreshKey }) {
   const [openWf, setOpenWf] = useState(null);
   useEffect(() => {
     let live = true;
-    api('/workflows?limit=100').then(d => { if (live) setItems(d.workflows || []); }).catch(() => live && setItems([]));
+    api('/workflows?limit=100').then(d => { if (live) { setItems(d.workflows || []); } }).catch(() => live && setItems([]));
     return () => { live = false; };
   }, [refreshKey]);
 
-  if (items === null) return <div className="panel"><div className="empty">Loading workflows…</div></div>;
+  if (items === null) { return <div className="panel"><div className="empty">Loading workflows…</div></div>; }
   if (!items.length) {
     return (
       <div className="panel">
@@ -540,7 +540,7 @@ await app.workflow(chain(
               const took = w.finished_at && w.created_at ? (w.finished_at - w.created_at) * 1000 : null;
               return (
                 <tr key={w.workflow_id} onClick={() => setOpenWf(w.workflow_id)} tabIndex={0}
-                  onKeyDown={e => { if (e.key === 'Enter') setOpenWf(w.workflow_id); }}>
+                  onKeyDown={e => { if (e.key === 'Enter') { setOpenWf(w.workflow_id); } }}>
                   <td><WfBadge status={w.status} /></td>
                   <td>
                     <div className="task-name">{w.name}</div>
@@ -586,7 +586,7 @@ function WorkflowDetail({ id, onClose, onOpenJob, notify, canOperate, refreshKey
     catch (e) { notify('error', e.message); }
     finally { setBusy(false); }
   };
-  if (!wf) return null;
+  if (!wf) { return null; }
   const hasFailed = wf.stages.some(st => st.steps.some(s => s.status === 'DeadLetter' || s.status === 'Failed'));
   // A Failed workflow waits for its failed steps (retry) or can be cancelled; with on_failure="continue"
   // it went on without them, so there is nothing to retry.
@@ -662,10 +662,10 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
   const run = async (cursor = null) => {
     setBusy(true); setError('');
     const params = new URLSearchParams({ limit: '50' });
-    for (const k of ['q', 'status', 'task_name', 'queue']) if (form[k]) params.set(k, form[k]);
-    if (form.since) params.set('since', String(toUnix(form.since)));
-    if (form.until) params.set('until', String(toUnix(form.until)));
-    if (cursor) params.set('cursor', cursor);
+    for (const k of ['q', 'status', 'task_name', 'queue']) { if (form[k]) { params.set(k, form[k]); } }
+    if (form.since) { params.set('since', String(toUnix(form.since))); }
+    if (form.until) { params.set('until', String(toUnix(form.until))); }
+    if (cursor) { params.set('cursor', cursor); }
     try {
       const d = await api(`/tasks/history?${params}`);
       setRows(r => (cursor ? [...r, ...d.tasks] : d.tasks));
@@ -721,7 +721,7 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
             <tbody>
               {rows.map(t => (
                 <tr key={t.task_id} onClick={() => onOpen(t.task_id)} tabIndex={0}
-                  onKeyDown={e => { if (e.key === 'Enter') onOpen(t.task_id); }}>
+                  onKeyDown={e => { if (e.key === 'Enter') { onOpen(t.task_id); } }}>
                   <td><StatusBadge status={t.status} /></td>
                   <td>
                     <div className="task-name">{t.task_name}</div>
@@ -755,11 +755,11 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
 // ── Run a task ───────────────────────────────────────────────────────────────
 
 function paramPlaceholder(p) {
-  if ('default' in p) return JSON.stringify(p.default);
-  if (p.annotation === 'int' || p.annotation === 'float') return '42';
-  if (p.annotation === 'str') return 'text';
-  if (p.annotation === 'list') return '[1, 2, 3]';
-  if (p.annotation === 'dict') return '{"key": "value"}';
+  if ('default' in p) { return JSON.stringify(p.default); }
+  if (p.annotation === 'int' || p.annotation === 'float') { return '42'; }
+  if (p.annotation === 'str') { return 'text'; }
+  if (p.annotation === 'list') { return '[1, 2, 3]'; }
+  if (p.annotation === 'dict') { return '{"key": "value"}'; }
   return 'value or JSON';
 }
 
@@ -799,7 +799,7 @@ function RunView({ registered, onQueued, notify }) {
     setBusy(true);
     try {
       const body = { task_name: name, args, kwargs, delay_seconds: Number(delay) || 0, on_success_url: webhook || null };
-      if (priority) body.priority = priority;
+      if (priority) { body.priority = priority; }
       const res = await api('/task/enqueue', { method: 'POST', body });
       notify('success', `${name} ${res.status === 'scheduled' ? 'scheduled' : 'queued'}.`, res.task_id);
       onQueued(res.task_id);
@@ -900,15 +900,15 @@ function RunView({ registered, onQueued, notify }) {
 // ── Workers ──────────────────────────────────────────────────────────────────
 
 function uptime(s) {
-  if (s === null || s === undefined) return '—';
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  if (s === null || s === undefined) { return '—'; }
+  if (s < 60) { return `${s}s`; }
+  if (s < 3600) { return `${Math.floor(s / 60)}m`; }
+  if (s < 86400) { return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`; }
   return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 }
 
 function WorkersView({ workers }) {
-  if (workers.length === 0) return <div className="panel"><GettingStarted /></div>;
+  if (workers.length === 0) { return <div className="panel"><GettingStarted /></div>; }
   return (
     <div className="panel">
       <div className="table-wrap">
@@ -1054,24 +1054,24 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
       ws.onmessage = ev => {
         const data = JSON.parse(ev.data);
         setRedisProblem(data.degraded ? (data.detail || "Can't reach Redis right now.") : null);
-        if (data.degraded) return;
-        if (data.metrics) setMetrics(data.metrics);
-        if (data.dlq) setDlq(data.dlq);
+        if (data.degraded) { return; }
+        if (data.metrics) { setMetrics(data.metrics); }
+        if (data.dlq) { setDlq(data.dlq); }
         setTick(t => t + 1);
       };
       ws.onclose = ev => {
         setConnected(false);
         if (ev.code === 4401) { window.dispatchEvent(new Event(UNAUTHORIZED_EVENT)); return; }
-        if (alive) retry = setTimeout(connect, 3000);
+        if (alive) { retry = setTimeout(connect, 3000); }
       };
       ws.onerror = () => ws.close();
     };
     connect();
-    return () => { alive = false; clearTimeout(retry); if (ws) ws.close(); };
+    return () => { alive = false; clearTimeout(retry); if (ws) { ws.close(); } };
   }, []);
 
   useEffect(() => {
-    if (connected) return;
+    if (connected) { return; }
     const poll = () => {
       api('/metrics').then(setMetrics).catch(() => {});
       api('/dlq').then(d => setDlq(d.tasks || [])).catch(() => {});
@@ -1088,9 +1088,9 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
     const run = () => {
       lastFetch.current = Date.now();
       const q = new URLSearchParams({ limit: '100' });
-      if (filter) q.set('status', filter);
-      if (nameFilter) q.set('task_name', nameFilter);
-      if (queueFilter) q.set('queue', queueFilter);
+      if (filter) { q.set('status', filter); }
+      if (nameFilter) { q.set('task_name', nameFilter); }
+      if (queueFilter) { q.set('queue', queueFilter); }
       api(`/tasks?${q}`).then(d => setTasks(d.tasks || [])).catch(() => {}).finally(() => setLoadingTasks(false));
     };
     const wait = Math.max(0, 1000 - (Date.now() - lastFetch.current));
@@ -1253,12 +1253,12 @@ export default function App() {
       </main></div>
     );
   }
-  if (!status) return <div className="auth-page"><p className="muted center">Loading…</p></div>;
-  if (status.setup_required) return <SetupScreen onDone={signedIn} {...screen} />;
+  if (!status) { return <div className="auth-page"><p className="muted center">Loading…</p></div>; }
+  if (status.setup_required) { return <SetupScreen onDone={signedIn} {...screen} />; }
   if (!status.user && invite) {
     return <InviteScreen token={invite} onDone={signedIn} {...screen}
       onCancel={() => { clearInviteFromUrl(); setInvite(null); }} />;
   }
-  if (!status.user) return <LoginScreen onDone={signedIn} notice={notice} {...screen} />;
+  if (!status.user) { return <LoginScreen onDone={signedIn} notice={notice} {...screen} />; }
   return <Dashboard me={status.user} authEnabled={status.auth_enabled} onSignOut={signOut} {...screen} />;
 }
