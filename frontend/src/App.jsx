@@ -210,12 +210,12 @@ const GROUP_MIN = 3;
 function groupRuns(tasks) {
   const out = [];
   for (const t of tasks) {
-    const last = out[out.length - 1];
+    const last = out.at(-1);
     if (last && last.task_name === t.task_name && last.status === t.status) { last.items.push(t); }
     else { out.push({ task_name: t.task_name, status: t.status, items: [t] }); }
   }
   // Key by the oldest job: new arrivals join at the top without closing an open group
-  for (const g of out) { g.key = g.items[g.items.length - 1].task_id; }
+  for (const g of out) { g.key = g.items.at(-1).task_id; }
   return out;
 }
 
@@ -237,7 +237,7 @@ function JobRow({ t, onOpen, nested }) {
 }
 
 function GroupRow({ g, open, toggle }) {
-  const newest = g.items[0], oldest = g.items[g.items.length - 1];
+  const newest = g.items[0], oldest = g.items.at(-1);
   const timed = g.items.filter(t => t.duration_ms !== undefined && t.duration_ms !== null && t.duration_ms !== '');
   const avg = timed.length ? timed.reduce((a, t) => a + Number(t.duration_ms), 0) / timed.length : null;
   return (
