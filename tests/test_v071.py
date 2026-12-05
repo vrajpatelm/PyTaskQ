@@ -319,7 +319,8 @@ async def test_waiting_inside_a_job_warns_once_per_job(env, caplog):
 
 def test_every_module_level_container_of_the_worker_is_reset_or_process_wide():
     from pytaskq import context
-    kinds = (dict, set, list, asyncio.Event, context.Latest)
+    from pytaskq.core.throttle import Throttle
+    kinds = (dict, set, list, asyncio.Event, context.Latest, Throttle)
     found = {name: value for name, value in vars(worker).items()
              if isinstance(value, kinds) and not name.startswith("__")}
     run_state = {n: v for n, v in found.items() if n not in worker._PROCESS_STATE}
@@ -330,6 +331,8 @@ def test_every_module_level_container_of_the_worker_is_reset_or_process_wide():
             value.append("leftover") if isinstance(value, list) else value.add("leftover")
         elif isinstance(value, asyncio.Event):
             value.set()
+        elif isinstance(value, Throttle):
+            value.mark("leftover")
         else:
             value.put("leftover", 1.0, None)
     worker.reset_run_state()
@@ -339,6 +342,8 @@ def test_every_module_level_container_of_the_worker_is_reset_or_process_wide():
         if isinstance(now, asyncio.Event) and now.is_set():
             left.append(name)
         elif isinstance(now, context.Latest) and now.take():
+            left.append(name)
+        elif isinstance(now, Throttle) and not now.ready("leftover", 3600):
             left.append(name)
         elif isinstance(now, (dict, set, list)) and now:
             left.append(name)

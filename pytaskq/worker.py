@@ -51,6 +51,7 @@ from pytaskq.core import pressure
 from pytaskq.core import queueing
 from pytaskq.core import redis_client
 from pytaskq.core import redis_health
+from pytaskq.core.throttle import Throttle
 from pytaskq.core.config import settings
 from pytaskq.pools import CpuPool, IoPool, PoolBroken, ProcessCrashed, TaskTimeoutError  # noqa: F401  (re-exported)
 from pytaskq.schemas.requests import Taskloader, Taskresult  # noqa: F401  (Taskresult kept for API compat)
@@ -311,18 +312,16 @@ async def _with_retries(op, what: str, task_id: str = ""):
 # ─────────────────────────────────────────────────────────────────────────────
 
 LEADER_TTL = 10                 # seconds; the leader renews it every second while it leads
-_leader_error_at = float("-inf")
+_say = Throttle()               # repeated warnings: at most one per key every so often (reset each run)
 
 
 async def is_leader() -> bool:
-    global _leader_error_at
     if shutdown_event.is_set():
         return False                   # stopping: the lock was handed over; don't take it back
     try:
         return bool(await redis_client.r.eval(LEADER_SCRIPT, 1, rkey("pytaskq:leader_lock"), WORKER_ID, LEADER_TTL))
     except Exception as e:
-        if time.monotonic() - _leader_error_at > 30:      # several loops ask at once: say it once
-            _leader_error_at = time.monotonic()
+        if _say.ready("leader_error", 30):      # several loops ask at once: say it once
             logger.warning(f"[Leader Election] Couldn't reach Redis ({redis_health.explain(e)}). "
                            f"Scheduling, cron and recovery wait until it answers.")
         return False
@@ -352,7 +351,6 @@ CRON_STATE_KEY = rkey("pytaskq:cron")          # HASH task → the latest tick h
 CRON_MISSED_KEY = rkey("pytaskq:cron:missed")       # HASH task → missed ticks; "task:at" → when last noticed
 CRON_SKIPPED_KEY = rkey("pytaskq:cron:skipped")      # HASH task → ticks skipped (queue paused, or overlap=False)
 CRON_LAST_KEY = rkey("pytaskq:cron:last")            # HASH task → id of the job its latest tick queued
-_overlap_warned: dict[str, float] = {}
 MISSED_COUNT_LIMIT = 10_000
 
 
@@ -437,8 +435,7 @@ async def run_due_cron_jobs(now: Optional[float] = None) -> int:
                                 f"({previous}) is still {str(still).lower()} (overlap=False).")
                 await r.hset(CRON_STATE_KEY, task_name, repr(tick_at))
                 continue
-            if busy and time.monotonic() - _overlap_warned.get(task_name, -3600.0) >= 3600:
-                _overlap_warned[task_name] = time.monotonic()
+            if busy and _say.ready(("cron_overlap", task_name), 3600):
                 logger.warning(f"[Cron] {task_name}: queuing the {prev_tick.isoformat()} run while the previous one "
                                f"({previous}) is still {str(still).lower()}, so runs overlap. Set overlap=False on the "
                                f"task to skip a tick instead.")
@@ -492,7 +489,6 @@ async def _next_promotion_in(r, moved: int) -> float:
 PROMOTE_BATCH = 500
 PROMOTE_BUDGET = 0.25          # seconds per pass, so the leader's other loops keep running
 _promote_from = 0              # where the last pass stopped (past jobs for full queues), or 0
-_held_back_logged = float("-inf")
 
 
 async def _promote_due_tasks(now: Optional[float] = None) -> int:
@@ -504,7 +500,7 @@ async def _promote_due_tasks(now: Optional[float] = None) -> int:
     up another queue's scheduled jobs and retries. A pass that runs out of time carries on from
     there next time (and starts from the front again after reaching the end).
     """
-    global _promote_from, _held_back_logged
+    global _promote_from
     r = redis_client.r
     now = clock.now() if now is None else now
     began = time.monotonic()
@@ -561,8 +557,7 @@ async def _promote_due_tasks(now: Optional[float] = None) -> int:
     _promote_from = 0 if reached_end else offset
     if moved_total:
         logger.info(f"[Scheduler] Moved {moved_total} due job(s) onto their queues")
-    if held and time.monotonic() - _held_back_logged > 60:
-        _held_back_logged = time.monotonic()
+    if held and _say.ready("held_back", 60):
         parts = ", ".join(f"'{q}' ({n:,})" for q, n in sorted(held.items(), key=lambda x: -x[1])[:5])
         logger.warning(f"[Scheduler] Due jobs are waiting because their queue is full (QUEUE_CAPACITY="
                        f"{settings.QUEUE_CAPACITY}): {parts}. They move as workers make room; other queues' "
@@ -834,9 +829,7 @@ class _Heartbeat(threading.Thread):
         super().__init__(name="pytaskq-heartbeat", daemon=True)
         self.stop_event = threading.Event()
         self._client = None
-        self._last_warning = float("-inf")
-        self._last_error = float("-inf")
-        self._last_stall_warning = float("-inf")
+        self._say = Throttle()
         self.gave_up = False
         self.blocked_for = 0.0
         self.claiming = True              # the first beat takes the name over from `_claim_from`
@@ -888,8 +881,7 @@ class _Heartbeat(threading.Thread):
         if stalled < REDIS_STALL or time.monotonic() - _loop_tick > LOOP_BLOCKED_WARN or _event_loop is None:
             return True
         if stalled < REDIS_STALL * 3:
-            if time.monotonic() - self._last_stall_warning > 30:
-                self._last_stall_warning = time.monotonic()
+            if self._say.ready("redis_stall", 30):
                 logger.error(f"[Watchdog] No answer from Redis on the event loop's connections for {stalled:.0f}s, "
                              f"while the heartbeat's own connection works. Reopening them.")
                 _event_loop.call_soon_threadsafe(_reopen_connections)
@@ -913,7 +905,7 @@ class _Heartbeat(threading.Thread):
                f"over its jobs (each such takeover counts toward MAX_RECOVERIES). " if gap >= HEARTBEAT_TTL else "")
             + "Run code like that as type=\"cpu\": it gets its own process."
         )
-        self._last_warning = time.monotonic()
+        self._say.mark("loop_blocked")         # the frozen warning covers the blocked loop
 
     def observe(self, waited: float, worked: float = 0.0) -> None:
         """
@@ -935,9 +927,8 @@ class _Heartbeat(threading.Thread):
             self.gave_up = True
             _give_up_blocked(blocked)
             return
-        if blocked < LOOP_BLOCKED_WARN or time.monotonic() - self._last_warning < 30:
+        if blocked < LOOP_BLOCKED_WARN or not self._say.ready("loop_blocked", 30):
             return
-        self._last_warning = time.monotonic()
         names = ", ".join(f"{name} ({tid})" for tid, name in list(_running_async.items())[:5])
         if names:
             logger.warning(
@@ -971,8 +962,7 @@ class _Heartbeat(threading.Thread):
                     next_beat = time.monotonic() + interval
                 except Exception as e:
                     next_beat = time.monotonic() + min(5.0, interval)
-                    if time.monotonic() - self._last_error > 30:
-                        self._last_error = time.monotonic()
+                    if self._say.ready("heartbeat_error", 30):
                         logger.warning(f"[Heartbeat] Couldn't send a heartbeat ({redis_health.explain(e)}). "
                                        f"Retrying every {min(5.0, interval):g}s")
             finally:
@@ -1582,12 +1572,11 @@ async def _progress_writer():
         await _flush_progress()
 
 
-_last_stuck_warning = float("-inf")
 
 
 async def _leave_for_other_workers(r, tasks, task_json) -> None:
     """Every IO thread is stuck in a timed-out task: put this IO job back for another worker."""
-    global _pause_popping_until, _last_stuck_warning
+    global _pause_popping_until
     io_pool = _pools.get("io")
     names = sorted({name for _, name, _ in io_pool.stuck.values()}) if io_pool else []
     await _with_retries(
@@ -1596,8 +1585,7 @@ async def _leave_for_other_workers(r, tasks, task_json) -> None:
                             side="back"),
         "put a job back", tasks.task_id)
     _pause_popping_until = time.monotonic() + 1.0
-    if time.monotonic() - _last_stuck_warning > 30:
-        _last_stuck_warning = time.monotonic()
+    if _say.ready("io_all_stuck", 30):
         logger.error(
             f"[IO pool] All {io_pool.size if io_pool else '?'} IO threads are still running tasks that timed out "
             f"or were cancelled "
@@ -2186,15 +2174,14 @@ def reset_run_state() -> None:
     a run is reset here (a test checks every container is either reset or listed in _PROCESS_STATE).
     """
     global _suspects, _name_lost, _skip_grace, _hard_stop, _pause_changed, _paused, _promote_from
-    global _pause_popping_until, _held_back_logged, _bad_lists_logged, _leader_error_at, _claim_from
+    global _pause_popping_until, _claim_from
     for container in (active_tasks, _running, _running_async, _held, _abandoned_async, _finishing, _rate_go,
-                      _leases, _lease_of, _jobs, _overlap_warned):
+                      _leases, _lease_of, _jobs, _say):
         container.clear()
     _progress.take()
     _suspects, _paused = set(), set()
     _skip_grace, _hard_stop, _pause_changed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     _name_lost, _promote_from, _pause_popping_until, _claim_from = False, 0, 0.0, None
-    _held_back_logged = _bad_lists_logged = _leader_error_at = float("-inf")
 
 
 async def consumer_task():
@@ -2306,8 +2293,7 @@ async def consumer_task():
     logger.info(f"Worker {WORKER_ID} started and ready to process tasks.")
 
     turn = 0
-    _last_quick_retry = _last_loop_error = float("-inf")
-    _last_loop_error_type: Optional[type] = None
+    _last_quick_retry = float("-inf")
 
     while not shutdown_event.is_set():
         slots = 0
@@ -2358,8 +2344,7 @@ async def consumer_task():
                 _last_quick_retry = now_m
                 await asyncio.sleep(0.2)
                 continue
-            if now_m - _last_loop_error > 30 or type(e) is not _last_loop_error_type:
-                _last_loop_error, _last_loop_error_type = now_m, type(e)
+            if _say.ready(("main_loop_error", type(e)), 30):
                 logger.error(f"[Main loop] Can't take jobs: {redis_health.explain(e)}. Retrying every 5s...")
             await asyncio.sleep(5)
             continue
@@ -2372,15 +2357,10 @@ async def consumer_task():
     await _shutdown(background, heart, cpu_pool, io_pool)
 
 
-_bad_lists_logged = float("-inf")
-
-
 def _report_bad_lists(keys: list) -> None:
     """A queue list holds another type (another app's key, a hand edit): it's skipped; say so once a minute."""
-    global _bad_lists_logged
-    if time.monotonic() - _bad_lists_logged < 60:
+    if not _say.ready("bad_lists", 60):
         return
-    _bad_lists_logged = time.monotonic()
     logger.error(f"[Main loop] Skipping Redis key(s) that should be queue lists but hold another type: "
                  f"{', '.join(map(str, keys))}. Jobs on the other queues still run. Rename or delete those keys "
                  f"(another app or a hand edit wrote them), or give PyTaskQ its own keys with REDIS_KEY_PREFIX.")

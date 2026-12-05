@@ -17,7 +17,6 @@ import json
 import logging
 import math
 import re
-import time
 import urllib.parse
 import uuid
 from typing import Any, Iterable, Optional
@@ -26,6 +25,7 @@ from pytaskq import tracing
 from pytaskq.core import clock
 from pytaskq.core.config import settings
 from pytaskq.core.keys import k as rkey, fill_scripts
+from pytaskq.core.throttle import Throttle
 
 logger = logging.getLogger("pytaskq")
 
@@ -652,14 +652,12 @@ async def enqueue(r, payload: dict, delay_seconds: float = 0, created_by: Option
         raise QueueFull(queue, int(reply[1]) if len(reply) > 1 else 0)
 
 
-_last_replica_warning = 0.0
+_say = Throttle()
 
 
 def _warn_unreplicated(task_id: str, acked: int, wanted: int) -> None:
-    global _last_replica_warning
-    if time.monotonic() - _last_replica_warning < 10:
+    if not _say.ready("unreplicated", 10):
         return
-    _last_replica_warning = time.monotonic()
     logger.warning(f"Job {task_id} is queued, but only {acked} of {wanted} Redis replica(s) confirmed it within "
                    f"REDIS_WAIT_TIMEOUT_MS ({settings.REDIS_WAIT_TIMEOUT_MS} ms). If the primary failed right now, "
                    f"it could be lost. Check the replicas (INFO replication).")

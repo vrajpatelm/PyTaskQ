@@ -526,7 +526,7 @@ async def test_cron_overlap_false_skips_a_tick_while_the_last_run_is_still_runni
 async def test_cron_runs_that_overlap_are_warned_about(env, caplog):
     r = env
     base = 1_800_000_000 - 1_800_000_000 % 60
-    worker._overlap_warned.clear()
+    worker._say.clear()
     with patch.object(worker, "TASKS", _cron_tasks(None)):
         await worker.run_due_cron_jobs(now=base + 5)
         await r.hset(f"task:{await r.hget('pytaskq:cron:last', 'sync')}", "status", "Processing")
