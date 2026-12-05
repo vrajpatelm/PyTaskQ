@@ -33,13 +33,13 @@ from tests.popping import pop_one  # noqa: E402
 
 @pytest.fixture
 def env(r):
-    bak_id, bak_q = worker.WORKER_ID, list(worker.QUEUES)
-    worker.WORKER_ID = "test-worker"
-    worker._scanned_legacy = True
+    bak_id, bak_q = worker.conf.WORKER_ID, list(worker.conf.QUEUES)
+    worker.conf.WORKER_ID = "test-worker"
+    worker.leader._scanned_legacy = True
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
         yield r
-    worker.WORKER_ID, worker.QUEUES = bak_id, bak_q
-    worker._hard_stop.clear()
+    worker.conf.WORKER_ID, worker.conf.QUEUES = bak_id, bak_q
+    worker.run.hard_stop.clear()
 
 
 @pytest.fixture
@@ -47,15 +47,15 @@ async def twin():
     """An async client for the code under test plus a factory of sync clients on the same fake server."""
     server = fakeredis.FakeServer()
     r = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
-    bak_id = worker.WORKER_ID
-    worker.WORKER_ID = "test-worker"
-    worker._scanned_legacy = True
+    bak_id = worker.conf.WORKER_ID
+    worker.conf.WORKER_ID = "test-worker"
+    worker.leader._scanned_legacy = True
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r), \
          patch.object(worker.redis_client, "make_sync_client",
                       lambda: fakeredis.FakeRedis(server=server, decode_responses=True)):
         yield r
-    worker.WORKER_ID = bak_id
-    worker._hard_stop.clear()
+    worker.conf.WORKER_ID = bak_id
+    worker.run.hard_stop.clear()
 
 
 @pytest.fixture
@@ -101,7 +101,7 @@ async def handle(r, raw, tasks, process_pool=None, thread_pool=None):
     await sem.acquire()
     own_pool = thread_pool is None
     thread_pool = thread_pool or ThreadPoolExecutor(max_workers=2)
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), process_pool, thread_pool)
     if own_pool:
         thread_pool.shutdown(wait=False)
@@ -201,7 +201,7 @@ async def test_b2_worker_leaves_io_jobs_for_others_when_every_thread_is_stuck(en
     with pytest.raises(TaskTimeoutError):
         await io.execute(brk_tasks.quick, (1.0,), {}, 0.1, nothing,
                          job=context.Job("old", lambda *a: None, task_name="quick"))
-    worker._pools["io"] = io
+    worker.state.pools["io"] = io
     try:
         raw = await queue_and_pop(r, queueing.new_payload("quick", task_id="q1"))
         await handle(r, raw, {"quick": {"handler": brk_tasks.quick, "type": "io"}}, thread_pool=io)
@@ -209,10 +209,10 @@ async def test_b2_worker_leaves_io_jobs_for_others_when_every_thread_is_stuck(en
         assert await r.llen("queue:default") == 1, "put back for another worker"
         meta = await r.hgetall("task:q1")
         assert meta["status"] == "Queued" and "IO threads" in meta["note"]
-        assert worker._pause_popping_until > time.monotonic()
+        assert worker.run.pause_popping_until > time.monotonic()
     finally:
-        worker._pools["io"] = None
-        worker._pause_popping_until = 0.0
+        worker.state.pools["io"] = None
+        worker.run.pause_popping_until = 0.0
         io.close()
 
 
@@ -235,7 +235,7 @@ async def test_b3_status_and_started_at_are_written_when_the_job_really_starts(e
     sem = asyncio.Semaphore(3)
     for _ in raws:
         await sem.acquire()
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         jobs = [asyncio.create_task(worker.handle_task(raw, sem, None, pool, ThreadPoolExecutor(1))) for raw in raws]
         await asyncio.sleep(0.25)
         statuses = [await r.hget(f"task:j{i}", "status") for i in range(3)]
@@ -278,7 +278,7 @@ async def test_b8_shutdown_puts_unfinished_jobs_back(env):
     r = env
     raw = await queue_and_pop(r, queueing.new_payload("job", task_id="u1", priority="low"))
     await r.hset("task:u1", "status", "Processing")
-    assert await worker._recover_worker("test-worker", "Put back: stopped") == 1
+    assert await worker.recovery.recover_worker("test-worker", "Put back: stopped") == 1
     assert await r.llen("processing_queue:test-worker") == 0
     assert await r.llen("queue:low") == 1
     meta = await r.hgetall("task:u1")
@@ -298,21 +298,21 @@ async def test_b8_consumer_stops_a_hung_job_after_the_grace_period(twin):
         time.sleep(3)
 
     await forever.delay()
-    with patch.object(worker, "TASKS", dict(app.TASKS)), patch.object(r, "aclose", _noop), patch.object(worker, "SHUTDOWN_GRACE", 0.5), \
-         patch.object(worker, "IO_WORKERS", 2), patch.object(worker, "CPU_WORKERS", 1):
+    with patch.object(worker.conf, "TASKS", dict(app.TASKS)), patch.object(r, "aclose", _noop), patch.object(worker.conf, "SHUTDOWN_GRACE", 0.5), \
+         patch.object(worker.conf, "IO_WORKERS", 2), patch.object(worker.conf, "CPU_WORKERS", 1):
         runner = asyncio.create_task(worker.consumer_task())
         for _ in range(100):
             if await r.hget(f"task:{(await r.lrange('tasks:recent', 0, 0))[0]}", "status") == "Processing":
                 break
             await asyncio.sleep(0.05)
-        worker.shutdown_event.set()
+        worker.state.shutdown_event.set()
         started = time.monotonic()
         await asyncio.wait_for(runner, 20)
     assert time.monotonic() - started < 12
     task_id = (await r.lrange("tasks:recent", 0, 0))[0]
     assert await r.hget(f"task:{task_id}", "status") == "Queued", "put back to run again"
     assert await r.llen("queue:default") == 1
-    assert worker.THREADS_LEFT_RUNNING == 1
+    assert worker.run.threads_left_running == 1
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -335,7 +335,7 @@ def _flaky(r, script, failures):
 async def test_b4_result_is_saved_once_redis_is_back(env, caplog):
     r = env
     raw = await queue_and_pop(r, queueing.new_payload("ok", task_id="b4"))
-    with _flaky(r, worker.COMPLETE_SCRIPT, 3), patch.object(worker.asyncio, "sleep", _fast_sleep):
+    with _flaky(r, worker.COMPLETE_SCRIPT, 3), patch.object(asyncio, "sleep", _fast_sleep):
         await handle(r, raw, {"ok": {"handler": lambda: "done", "type": "io"}})
     meta = await r.hgetall("task:b4")
     assert meta["status"] == "Success" and meta["result"] == "done"
@@ -347,7 +347,7 @@ async def test_b4_result_is_saved_once_redis_is_back(env, caplog):
 async def test_b4_failure_is_recorded_once_redis_is_back(env):
     r = env
     raw = await queue_and_pop(r, queueing.new_payload("bad", task_id="b4f", max_retries=0))
-    with _flaky(r, worker.FAIL_SCRIPT, 2), patch.object(worker.asyncio, "sleep", _fast_sleep):
+    with _flaky(r, worker.FAIL_SCRIPT, 2), patch.object(asyncio, "sleep", _fast_sleep):
         await handle(r, raw, {"bad": {"handler": lambda: 1 / 0, "type": "io"}})
     assert await r.hget("task:b4f", "status") == "DeadLetter"
     assert await r.llen("dlq") == 1, "one dead letter, not one per attempt"
@@ -367,7 +367,7 @@ async def test_b4_a_lost_reply_doesnt_duplicate_the_dead_letter(env):
             state["done"] = True
             raise RedisConnectionError("reply lost")
         return result
-    with patch.object(r, "eval", side_effect=ev), patch.object(worker.asyncio, "sleep", _fast_sleep):
+    with patch.object(r, "eval", side_effect=ev), patch.object(asyncio, "sleep", _fast_sleep):
         await handle(r, raw, {"bad": {"handler": lambda: 1 / 0, "type": "io"}})
     assert await r.llen("dlq") == 1
     assert int(await r.get("stats:failed")) == 1
@@ -378,13 +378,13 @@ async def test_b4_leader_recovers_jobs_of_a_worker_without_heartbeat(env):
     r = env
     await queueing.enqueue(r, queueing.new_payload("job", task_id="o1"))
     await r.rpoplpush("queue:default", "processing_queue:gone-worker")
-    await r.sadd(worker.WORKERS_KEY, "gone-worker")
+    await r.sadd(worker.conf.WORKERS_KEY, "gone-worker")
     await queueing.enqueue(r, queueing.new_payload("job", task_id="o2"))
     await r.rpoplpush("queue:default", "processing_queue:legacy-worker")     # 0.4.0: not in the set
-    worker._scanned_legacy = False
-    assert await worker._sweep_dead_workers() == 2
+    worker.leader._scanned_legacy = False
+    assert await worker.leader._sweep_dead_workers() == 2
     assert await r.llen("queue:default") == 2
-    assert not await r.sismember(worker.WORKERS_KEY, "gone-worker")
+    assert not await r.sismember(worker.conf.WORKERS_KEY, "gone-worker")
 
 
 async def test_b4_sweeper_leaves_live_workers_and_itself_alone(env):
@@ -392,9 +392,9 @@ async def test_b4_sweeper_leaves_live_workers_and_itself_alone(env):
     for wid in ("alive", "test-worker"):
         await queueing.enqueue(r, queueing.new_payload("job"))
         await r.rpoplpush("queue:default", f"processing_queue:{wid}")
-        await r.sadd(worker.WORKERS_KEY, wid)
+        await r.sadd(worker.conf.WORKERS_KEY, wid)
     await r.zadd("active_workers", {"alive": time.time() + 30})
-    assert await worker._sweep_dead_workers() == 0
+    assert await worker.leader._sweep_dead_workers() == 0
     assert await r.llen("processing_queue:alive") == 1 and await r.llen("processing_queue:test-worker") == 1
 
 
@@ -415,28 +415,28 @@ async def _noop(*_a, **_k):
 
 async def test_b5_heartbeat_continues_while_the_event_loop_is_blocked(twin, caplog):
     r = twin
-    with patch.object(worker, "HEARTBEAT_TTL", 3), patch.object(worker, "LOOP_BLOCKED_WARN", 1):
-        heart = worker._Heartbeat()
+    with patch.object(worker.conf, "HEARTBEAT_TTL", 3), patch.object(worker.conf, "LOOP_BLOCKED_WARN", 1):
+        heart = worker.heartbeat.Heartbeat()
         heart.beat()
         first = await r.zscore("active_workers", "test-worker")
-        worker._running_async["t-block"] = "blocks_loop"
-        worker._loop_tick = time.monotonic()
+        worker.run.running_async["t-block"] = "blocks_loop"
+        worker.run.loop_tick = time.monotonic()
         heart.start()
         time.sleep(2.6)                    # blocks the event loop, like time.sleep inside an async task
         heart.stop()
         heart.join(3)
-        worker._running_async.clear()
+        worker.run.running_async.clear()
     assert await r.zscore("active_workers", "test-worker") > first, "heartbeat kept going"
     assert "event loop has been blocked" in caplog.text and "blocks_loop (t-block)" in caplog.text
 
 
 async def test_b5_heartbeat_ttl_is_configurable(twin):
     r = twin
-    with patch.object(worker, "HEARTBEAT_TTL", 90):
-        worker._Heartbeat().beat()
+    with patch.object(worker.conf, "HEARTBEAT_TTL", 90):
+        worker.heartbeat.Heartbeat().beat()
     assert await r.zscore("active_workers", "test-worker") - clock.now() > 85
     assert await r.hget("worker:test-worker", "heartbeat_ttl") == "90"
-    assert await r.sismember(worker.WORKERS_KEY, "test-worker")
+    assert await r.sismember(worker.conf.WORKERS_KEY, "test-worker")
 
 
 async def test_b5_async_task_timeout_is_cancelled(env):
@@ -485,7 +485,7 @@ async def test_b6_job_finishing_during_the_sweep_isnt_queued_again(env):
                          raw, "0", "0", "race", "1", "1", "1", "", 60, *queueing.keep_args())
         return items
     with patch.object(r, "lrange", side_effect=lrange_then_finish):
-        assert await worker._sweep_dead_workers() == 0
+        assert await worker.leader._sweep_dead_workers() == 0
     assert await r.hget("task:race", "status") == "Success"
     assert await r.llen("queue:default") == 0, "not queued a second time"
 
@@ -507,7 +507,7 @@ async def test_b6_job_failing_during_the_sweep_isnt_queued_twice(env):
                          "race2", repr(time.time()), *queueing.keep_args(), "status", "RetryScheduled")
         return items
     with patch.object(r, "lrange", side_effect=lrange_then_fail):
-        assert await worker._sweep_dead_workers() == 0
+        assert await worker.leader._sweep_dead_workers() == 0
     assert await r.llen("queue:default") == 0 and await r.zcard("delayed_tasks") == 1
 
 
@@ -516,17 +516,17 @@ async def test_b6_finished_job_left_in_a_list_is_dropped_not_rerun(env):
     await queue_and_pop(r, queueing.new_payload("job", task_id="fin"))
     await r.hset("task:fin", "status", "Success")
     await r.rename("processing_queue:test-worker", "processing_queue:old")
-    await r.sadd(worker.WORKERS_KEY, "old")
-    await worker._sweep_dead_workers()
+    await r.sadd(worker.conf.WORKERS_KEY, "old")
+    await worker.leader._sweep_dead_workers()
     assert await r.llen("processing_queue:old") == 0 and await r.llen("queue:default") == 0
     assert await r.hget("task:fin", "status") == "Success"
 
 
 async def test_b6_worker_back_from_a_pause_is_not_forgotten(env):
     r = env
-    await r.sadd(worker.WORKERS_KEY, "paused")
+    await r.sadd(worker.conf.WORKERS_KEY, "paused")
     await r.zadd("active_workers", {"paused": time.time() + 30})    # it sent a heartbeat meanwhile
-    done = await r.eval(worker.FORGET_WORKER_SCRIPT, 3, "active_workers", "worker:paused", worker.WORKERS_KEY,
+    done = await r.eval(worker.FORGET_WORKER_SCRIPT, 3, "active_workers", "worker:paused", worker.conf.WORKERS_KEY,
                         "paused", repr(time.time()))
     assert done == 0 and await r.zscore("active_workers", "paused")
 
@@ -554,14 +554,14 @@ async def test_b7_cron_job_record_exists_before_it_can_be_taken(env):
             seen["status"] = await r.hget(f"task:{tid}", "status")
             seen["id"] = tid
         return result
-    with patch.object(worker, "TASKS", q.TASKS), patch.object(r, "eval", side_effect=ev):
-        assert await worker.run_due_cron_jobs() == 1
+    with patch.object(worker.conf, "TASKS", q.TASKS), patch.object(r, "eval", side_effect=ev):
+        assert await worker.leader.run_due_cron_jobs() == 1
     assert seen["status"] == "Queued"
     raw = await pop_one(r, "processing_queue:test-worker", "queue:default")
     await handle(r, raw, q.TASKS)
     assert await r.hget(f"task:{seen['id']}", "status") == "Success"
-    with patch.object(worker, "TASKS", q.TASKS):
-        assert await worker.run_due_cron_jobs() == 0, "same tick: locked"
+    with patch.object(worker.conf, "TASKS", q.TASKS):
+        assert await worker.leader.run_due_cron_jobs() == 0, "same tick: locked"
     assert await r.hget(f"task:{seen['id']}", "status") == "Success"
 
 
@@ -610,7 +610,7 @@ async def test_b9_promotion_fills_a_queue_only_up_to_capacity(env):
         await queueing.enqueue(r, queueing.new_payload("x", task_id=f"d{i}"), delay_seconds=1)
     await queueing.enqueue(r, queueing.new_payload("x", task_id="img", queue="images"), delay_seconds=1)
     with patch.object(settings, "QUEUE_CAPACITY", 10):
-        moved = await worker._promote_due_tasks(now=now + 10)
+        moved = await worker.leader._promote_due_tasks(now=now + 10)
     assert moved == 11
     assert await r.llen("queue:default") == 10 and await r.llen("queue:images:default") == 1
     assert await r.zcard("delayed_tasks") == 20
@@ -704,11 +704,11 @@ async def test_b12_poison_entry_in_the_delayed_set_is_removed_once(env, caplog):
     r = env
     await r.zadd("delayed_tasks", {"42": 0, "{not json": 0})
     await queueing.enqueue(r, queueing.new_payload("x", task_id="fine"), delay_seconds=1)
-    assert await worker._promote_due_tasks(now=time.time() + 5) == 1
+    assert await worker.leader._promote_due_tasks(now=time.time() + 5) == 1
     assert await r.zcard("delayed_tasks") == 0
     assert await r.llen("dlq") == 2
     caplog.clear()
-    await worker._promote_due_tasks(now=time.time() + 5)
+    await worker.leader._promote_due_tasks(now=time.time() + 5)
     assert "Error" not in caplog.text
 
 
@@ -753,11 +753,11 @@ async def test_b14_named_worker_restart_puts_its_jobs_back_at_once(env):
     await queue_and_pop(r, queueing.new_payload("job", task_id="k1"))
     # Its previous run on this machine died (kill -9): fresh heartbeat, but that process is gone.
     await r.zadd("active_workers", {"test-worker": clock.now() + 25})
-    await r.hset("worker:test-worker", mapping={"hostname": worker.HOSTNAME, "pid": 999999})
+    await r.hset("worker:test-worker", mapping={"hostname": worker.conf.HOSTNAME, "pid": 999999})
     started = time.monotonic()
-    await worker._claim_name(r)
+    await worker.lifecycle._claim_name(r)
     assert time.monotonic() - started < 1
-    assert await worker._recover_worker("test-worker", "Put back after restart") == 1
+    assert await worker.recovery.recover_worker("test-worker", "Put back after restart") == 1
     assert await r.llen("queue:default") == 1
 
 
@@ -773,13 +773,13 @@ async def test_b14_name_in_use_by_a_live_worker_is_refused(env):
     beating = asyncio.create_task(keeps_beating())
     try:
         with pytest.raises(SystemExit, match="Another worker named 'test-worker'"):
-            await worker._claim_name(r)       # (same task: SystemExit must not escape a task in tests)
+            await worker.lifecycle._claim_name(r)       # (same task: SystemExit must not escape a task in tests)
     finally:
         beating.cancel()
 
 
 def test_b14_worker_names_are_checked():
-    assert worker.worker_name("w-{hostname}") == f"w-{worker.HOSTNAME}"
+    assert worker.worker_name("w-{hostname}") == f"w-{worker.conf.HOSTNAME}"
     with pytest.raises(SystemExit):
         worker.worker_name("bad name!")
 
@@ -854,8 +854,8 @@ async def test_b19_promotion_works_in_batches_with_one_log_line(env, caplog):
         await pipe.execute()
     caplog.set_level(logging.INFO, logger="worker")
     # One pass moves all of them: a large time budget, so a slow machine doesn't end the pass early.
-    with patch.object(settings, "QUEUE_CAPACITY", 0), patch.object(worker, "PROMOTE_BUDGET", 60):
-        assert await worker._promote_due_tasks() == 1200
+    with patch.object(settings, "QUEUE_CAPACITY", 0), patch.object(worker.leader, "PROMOTE_BUDGET", 60):
+        assert await worker.leader._promote_due_tasks() == 1200
     assert await r.llen("queue:default") == 1200
     lines = [m for m in caplog.messages if "[Scheduler]" in m]
     assert lines == ["[Scheduler] Moved 1200 due job(s) onto their queues"]
@@ -864,10 +864,10 @@ async def test_b19_promotion_works_in_batches_with_one_log_line(env, caplog):
 async def test_b20_leader_lock_is_only_extended_by_its_owner(env):
     r = env
     await r.set("pytaskq:leader_lock", "someone-else", ex=5)
-    assert await worker.is_leader() is False
+    assert await worker.leader.is_leader() is False
     assert await r.ttl("pytaskq:leader_lock") <= 5
     await r.delete("pytaskq:leader_lock")
-    assert await worker.is_leader() is True
+    assert await worker.leader.is_leader() is True
     assert await r.get("pytaskq:leader_lock") == "test-worker"
 
 

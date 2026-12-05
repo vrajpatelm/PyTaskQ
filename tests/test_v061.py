@@ -12,7 +12,7 @@ import pytest
 
 import pytaskq.worker as worker
 from pytaskq import workflows
-from pytaskq.core import queueing
+from pytaskq.core import clock, queueing
 from tests.test_break_fixes import _noop, twin  # noqa: F401  (fixture)
 from tests.test_v050 import client, env, pop, run_one  # noqa: F401  (fixtures)
 from tests.test_v060 import _statuses, _until, fleet, needs_redis, redis_url  # noqa: F401  (fixtures)
@@ -57,7 +57,7 @@ async def test_a_retry_keeps_the_cancel_request_and_never_runs(env):
     await run_one(r, tasks)
     assert await r.hget("task:c3", "status") == "RetryScheduled"
     assert await r.exists("cancel:c3")
-    await worker._promote_due_tasks(now=time.time() + 3600)
+    await worker.leader._promote_due_tasks(now=time.time() + 3600)
     await run_one(r, tasks)
     assert await r.hget("task:c3", "status") == "Cancelled"
 
@@ -114,10 +114,10 @@ async def test_an_unreceived_job_is_put_back_at_the_second_check(env):
     r = env
     await queueing.enqueue(r, queueing.new_payload("job", task_id="o1", priority="low"))
     raw = await pop(r)                                  # moved into our list; the reply "never arrived"
-    assert await worker._reconcile_own_list() == 0, "the first check only notes it"
-    assert await r.llen(worker._processing_key()) == 1
-    assert await worker._reconcile_own_list() == 1
-    assert await r.llen(worker._processing_key()) == 0
+    assert await worker.recovery._reconcile_own_list() == 0, "the first check only notes it"
+    assert await r.llen(worker.conf.processing_key()) == 1
+    assert await worker.recovery._reconcile_own_list() == 1
+    assert await r.llen(worker.conf.processing_key()) == 0
     assert await r.llen("queue:low") == 1, "back on its own queue and priority"
     meta = await r.hgetall("task:o1")
     assert meta["status"] == "Queued" and "never reached it" in meta["note"]
@@ -128,22 +128,22 @@ async def test_held_jobs_are_never_put_back(env):
     r = env
     await queueing.enqueue(r, queueing.new_payload("job", task_id="o2"))
     raw = await pop(r)
-    worker._hold(raw)
+    worker.recovery.note_held(raw)
     for _ in range(3):
-        assert await worker._reconcile_own_list() == 0
-    assert await r.llen(worker._processing_key()) == 1
-    worker._unhold(raw)
-    assert worker._held == {}
+        assert await worker.recovery._reconcile_own_list() == 0
+    assert await r.llen(worker.conf.processing_key()) == 1
+    worker.recovery.note_released(raw)
+    assert worker.run.held == {}
 
 
 async def test_a_job_received_between_two_checks_is_kept(env):
     r = env
     await queueing.enqueue(r, queueing.new_payload("job", task_id="o3"))
     raw = await pop(r)
-    assert await worker._reconcile_own_list() == 0      # its reply is still on its way
-    worker._hold(raw)                                   # …and arrives
-    assert await worker._reconcile_own_list() == 0
-    assert await r.llen(worker._processing_key()) == 1
+    assert await worker.recovery._reconcile_own_list() == 0      # its reply is still on its way
+    worker.recovery.note_held(raw)                                   # …and arrives
+    assert await worker.recovery._reconcile_own_list() == 0
+    assert await r.llen(worker.conf.processing_key()) == 1
 
 
 async def test_a_running_worker_holds_its_jobs_and_puts_back_the_rest(twin):
@@ -158,21 +158,21 @@ async def test_a_running_worker_holds_its_jobs_and_puts_back_the_rest(twin):
         return n
 
     first = (await slow.delay(1))["task_id"]
-    with patch.object(worker, "TASKS", dict(app.TASKS)), patch.object(r, "aclose", _noop), \
-            patch.object(worker, "SHUTDOWN_GRACE", 2), patch.object(worker, "RECONCILE_EVERY", 3600):
+    with patch.object(worker.conf, "TASKS", dict(app.TASKS)), patch.object(r, "aclose", _noop), \
+            patch.object(worker.conf, "SHUTDOWN_GRACE", 2), patch.object(worker.recovery, "RECONCILE_EVERY", 3600):
         runner = asyncio.create_task(worker.consumer_task())
         assert await _until(lambda: _is(r, first, "Processing"), 10)
         for _ in range(2):
-            assert await worker._reconcile_own_list() == 0, "a job the worker runs is never put back"
+            assert await worker.recovery._reconcile_own_list() == 0, "a job the worker runs is never put back"
         orphan = queueing.new_payload("slow", [2], task_id="orphan", queue="ghost")
         await queueing.enqueue(r, orphan)
-        await r.rpoplpush(queueing.queue_key("default", "ghost"), worker._processing_key())
-        await worker._reconcile_own_list()
-        assert await worker._reconcile_own_list() == 1
+        await r.rpoplpush(queueing.queue_key("default", "ghost"), worker.conf.processing_key())
+        await worker.recovery._reconcile_own_list()
+        assert await worker.recovery._reconcile_own_list() == 1
         assert await r.llen(queueing.queue_key("default", "ghost")) == 1
         gate.set()
         assert await _until(lambda: _is(r, first, "Success"), 10)
-        worker.shutdown_event.set()
+        worker.state.shutdown_event.set()
         await asyncio.wait_for(runner, 20)
 
 
@@ -257,24 +257,24 @@ async def test_rate_decisions_use_redis_clock_not_the_workers(env):
     r = env
     tasks = {"call": {"handler": lambda n: n, "type": "io", "max_retries": 0, "rate_limit": "2/s",
                       "rate_interval": 0.5}}
-    await r.set(worker.limit_key("started", "call"), f"{time.time():.6f}")     # another worker started one now
+    await r.set(worker.admission.limit_key("started", "call"), f"{time.time():.6f}")     # another worker started one now
     await queueing.enqueue(r, queueing.new_payload("call", [1], task_id="k1"))
     ahead = time.time() + 0.45
-    with patch.object(worker.clock, "now", lambda: ahead), patch.object(worker, "RATE_HOLD", 0):
+    with patch.object(clock, "now", lambda: ahead), patch.object(worker.admission, "RATE_HOLD", 0):
         await run_one(r, tasks)                         # this worker's clock runs 0.45 s ahead
     assert await r.hget("task:k1", "status") != "Success", "started 0.05 s after the last start, not 0.5 s"
 
 
 async def test_the_promoter_wakes_when_the_next_job_is_due(env):
     r = env
-    assert await worker._next_promotion_in(r, 0) == worker.PROMOTE_IDLE
+    assert await worker.leader._next_promotion_in(r, 0) == worker.leader.PROMOTE_IDLE
     now = time.time()
-    with patch.object(worker.clock, "now", lambda: now):
+    with patch.object(clock, "now", lambda: now):
         await r.zadd("delayed_tasks", {"x": now + 0.3})
-        assert await worker._next_promotion_in(r, 0) == pytest.approx(0.3, abs=0.01)
+        assert await worker.leader._next_promotion_in(r, 0) == pytest.approx(0.3, abs=0.01)
         await r.zadd("delayed_tasks", {"y": now - 1})
-        assert await worker._next_promotion_in(r, 1) == worker.PROMOTE_MIN, "just became due: look again"
-        assert await worker._next_promotion_in(r, 0) == worker.PROMOTE_IDLE, "can't move (queue full): back off"
+        assert await worker.leader._next_promotion_in(r, 1) == worker.leader.PROMOTE_MIN, "just became due: look again"
+        assert await worker.leader._next_promotion_in(r, 0) == worker.leader.PROMOTE_IDLE, "can't move (queue full): back off"
 
 
 @needs_redis

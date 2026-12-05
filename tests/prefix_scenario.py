@@ -41,12 +41,12 @@ def tick():
 
 async def main():
     r = redis_client.r
-    worker.WORKER_ID = "w-" + (os.environ.get("REDIS_KEY_PREFIX") or "none")
+    worker.conf.WORKER_ID = "w-" + (os.environ.get("REDIS_KEY_PREFIX") or "none")
     worker.set_tasks(app.TASKS, app_name="scenario")
-    worker.QUEUES = ["default", "other"]
+    worker.conf.QUEUES = ["default", "other"]
     await app.publish()
-    await worker._startup("")
-    worker._Heartbeat().beat()
+    await worker.lifecycle._startup("")
+    worker.heartbeat.Heartbeat().beat()
 
     # jobs of every kind
     await ok.delay(1)
@@ -56,32 +56,32 @@ async def main():
     late = await ok.apply_async([4], countdown=1)
     cancel_me = await ok.apply_async([5], countdown=600)
     await app.cancel(cancel_me["task_id"])
-    await worker.run_due_cron_jobs()
+    await worker.leader.run_due_cron_jobs()
 
     sem = asyncio.Semaphore(100)
     pool = ThreadPoolExecutor(4)
 
     async def run_all():
         while True:
-            keys = worker.pop_keys(worker.QUEUES)
-            raw = await pop_one(r, worker._processing_key(), *keys)
+            keys = worker.pop_keys(worker.conf.QUEUES)
+            raw = await pop_one(r, worker.conf.processing_key(), *keys)
             if not raw:
                 return
             await sem.acquire()
             await worker.handle_task(raw, sem, None, None, pool)
 
     await run_all()
-    await worker._promote_due_tasks(now=time.time() + 100)   # the retry and the 1 s job
+    await worker.leader._promote_due_tasks(now=time.time() + 100)   # the retry and the 1 s job
     await run_all()
 
     # a crashed worker's job is recovered
     await ok.delay(6)
     keys = worker.pop_keys(["default"])
-    await pop_one(r, worker.rkey("processing_queue:crashed"), *keys)
-    await r.sadd(worker.WORKERS_KEY, "crashed")
-    await worker._sweep_dead_workers()
+    await pop_one(r, worker.conf.rkey("processing_queue:crashed"), *keys)
+    await r.sadd(worker.conf.WORKERS_KEY, "crashed")
+    await worker.leader._sweep_dead_workers()
     await run_all()
-    await worker.is_leader()
+    await worker.leader.is_leader()
     await queueing.prune_queues(r)
 
     # the API: dead letters, sign-in, dashboard numbers

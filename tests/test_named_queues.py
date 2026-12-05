@@ -38,11 +38,11 @@ from tests.popping import pop_one  # noqa: E402
 
 @pytest.fixture
 def env(r):
-    bak_id, bak_q = worker.WORKER_ID, list(worker.QUEUES)
-    worker.WORKER_ID = "test-worker"
+    bak_id, bak_q = worker.conf.WORKER_ID, list(worker.conf.QUEUES)
+    worker.conf.WORKER_ID = "test-worker"
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
         yield r
-    worker.WORKER_ID, worker.QUEUES = bak_id, bak_q
+    worker.conf.WORKER_ID, worker.conf.QUEUES = bak_id, bak_q
 
 
 @pytest.fixture
@@ -63,7 +63,7 @@ async def run(r, tasks, raw):
     pool = ThreadPoolExecutor(max_workers=2)
     sem = asyncio.Semaphore(1)
     await sem.acquire()
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, pool)
     pool.shutdown(wait=True)
     assert sem._value == 1
@@ -152,7 +152,7 @@ async def test_sdk_queue_options():
 def test_worker_serves_its_tasks_queues_by_default(monkeypatch):
     app, _, _ = images_app()
     monkeypatch.setattr(settings, "WORKER_QUEUES", "")
-    with patch.object(worker, "TASKS", dict(app.TASKS)):
+    with patch.object(worker.conf, "TASKS", dict(app.TASKS)):
         assert worker.resolve_queues() == ["default", "images"]
         assert worker.resolve_queues("images") == ["images"]
         assert worker.resolve_queues(" b , a ,b") == ["b", "a"]
@@ -160,14 +160,14 @@ def test_worker_serves_its_tasks_queues_by_default(monkeypatch):
         assert worker.resolve_queues() == ["images", "default"]
         with pytest.raises(ValueError):
             worker.resolve_queues("Bad Name")
-    with patch.object(worker, "TASKS", {}):
+    with patch.object(worker.conf, "TASKS", {}):
         monkeypatch.setattr(settings, "WORKER_QUEUES", "")
         assert worker.resolve_queues() == ["default"], "an app without tasks serves the default queue"
 
 
 def test_pop_order_is_priority_first_and_queues_take_turns():
     """With PRIORITY_WEIGHTS=strict (weighted priorities, the 0.5 default, are tested in test_v050.py)."""
-    with patch.object(worker, "_SCHEDULE", ["high"]):
+    with patch.object(worker.conf, "SCHEDULE", ["high"]):
         _check_strict_pop_order()
 
 
@@ -212,7 +212,7 @@ async def test_retry_goes_back_to_the_same_queue(env):
     await run(r, {"boom": {"handler": boom, "type": "io", "queue": "images"}}, raw)
     retry_raw = (await r.zrange("delayed_tasks", 0, -1))[0]
     assert json.loads(retry_raw)["queue"] == "images"
-    assert await worker._promote_due_tasks(now=time.time() + 60) == 1
+    assert await worker.leader._promote_due_tasks(now=time.time() + 60) == 1
     assert await r.llen("queue:images:low") == 1 and await r.llen("queue:low") == 0
 
 
@@ -224,7 +224,7 @@ async def test_crash_recovery_and_cancel_after_a_later_retry(env):
     await queueing.enqueue(r, queueing.new_payload("job", queue="images", priority="low", task_id="t2"))
     await pop_one(r, "processing_queue:dead", "queue:images:low")
     await r.zadd("active_workers", {"dead": time.time() - 100})
-    assert await worker._sweep_dead_workers() == 1
+    assert await worker.leader._sweep_dead_workers() == 1
     assert await r.llen("queue:images:low") == 2, "recovered onto its own queue and priority"
     assert json.loads(await r.lindex("queue:images:low", -1))["task_id"] == "t1", "first in line"
     assert await r.hget("task:t1", "priority") == "low"
@@ -233,7 +233,7 @@ async def test_crash_recovery_and_cancel_after_a_later_retry(env):
     # It fails once on the next worker and its retry is promoted: back on the low list.
     raw = await pop(r, ["images"])
     await run(r, {"job": {"handler": lambda: 1 / 0, "type": "io"}}, raw)
-    await worker._promote_due_tasks(now=time.time() + 60)
+    await worker.leader._promote_due_tasks(now=time.time() + 60)
     assert await r.llen("queue:images:low") == 1
 
     ok, status = await queueing.cancel(r, "t1")
@@ -306,7 +306,7 @@ async def test_job_is_handed_back_when_another_worker_has_the_task(env):
     assert pressure._pending["handed_back"] >= 1, "shows up in Settings → Performance"
 
     # Popped by the wrong worker again: still handed back, and the first time is kept.
-    await worker._promote_due_tasks(now=time.time() + 5)
+    await worker.leader._promote_due_tasks(now=time.time() + 5)
     raw2 = await pop(r, ["default"])
     await run(r, {}, raw2)
     again = json.loads((await r.zrange("delayed_tasks", 0, -1))[0])
@@ -329,7 +329,7 @@ async def test_hand_backs_stop_after_a_while_then_it_fails_normally(env):
     await other.publish()
     p = queueing.new_payload("their_task", task_id="h2")
     p["bounces"] = 300
-    p["handed_back_since"] = time.time() - worker.HAND_BACK_FOR - 1     # handed back for over 10 minutes
+    p["handed_back_since"] = time.time() - worker.conf.HAND_BACK_FOR - 1     # handed back for over 10 minutes
     await r.lpush("processing_queue:test-worker", json.dumps(p))
     await run(r, {}, json.dumps(p))
     assert await r.hget("task:h2", "status") == "RetryScheduled"
@@ -340,7 +340,7 @@ async def test_unknown_everywhere_fails_without_hand_back(env):
     r = env
     p = queueing.new_payload("nobody_has_this", task_id="h3")
     await r.lpush("processing_queue:test-worker", json.dumps(p))
-    with patch.object(worker, "HAND_BACK_FOR", 0):          # UNKNOWN_TASK_WAIT=0: don't wait for a deploy
+    with patch.object(worker.conf, "HAND_BACK_FOR", 0):          # UNKNOWN_TASK_WAIT=0: don't wait for a deploy
         await run(r, {}, json.dumps(p))
     assert await r.hget("task:h3", "status") == "RetryScheduled"
     retry = json.loads((await r.zrange("delayed_tasks", 0, -1))[0])
@@ -429,9 +429,9 @@ def _at(year, month, day, hour, minute, second=30):
 async def cron_runs(r, tasks, now):
     """These tests jump the clock around to check time-zone math; forget which ticks were handled
     (since 0.5 PyTaskQ remembers that, to notice missed runs; catch-up is tested in test_v050.py)."""
-    await r.delete(worker.CRON_STATE_KEY)
-    with patch.object(worker, "TASKS", tasks):
-        return await worker.run_due_cron_jobs(now=now)
+    await r.delete(worker.leader.CRON_STATE_KEY)
+    with patch.object(worker.conf, "TASKS", tasks):
+        return await worker.leader.run_due_cron_jobs(now=now)
 
 
 async def test_cron_defaults_to_utc_whatever_the_machine_clock(env, monkeypatch):
@@ -493,7 +493,7 @@ def test_bad_time_zones_are_caught_early(monkeypatch):
         app.task(tz="UTC")(lambda: None)
     app.task(cron="0 9 * * *", tz="utc", name="fine")(lambda: None)
     monkeypatch.setattr(settings, "CRON_TIMEZONE", "Nowhere/Land")
-    with patch.object(worker, "TASKS", {"x": {"handler": print, "cron": "* * * * *"}}):
+    with patch.object(worker.conf, "TASKS", {"x": {"handler": print, "cron": "* * * * *"}}):
         with pytest.raises(SystemExit, match="Unknown time zone"):
             worker.check_cron_zones()
 
@@ -519,7 +519,7 @@ async def test_counts_stay_right_through_a_crash(env):
     o = await queueing.queue_overview(r)
     assert (o["waiting"], o["processing"]) == (2, 1)
     await r.zadd("active_workers", {"w1": time.time() - 1})    # w1 dies
-    await worker._sweep_dead_workers()
+    await worker.leader._sweep_dead_workers()
     o = await queueing.queue_overview(r)
     assert (o["waiting"], o["processing"], o["live_workers"]) == (3, 0, [])
 
@@ -581,10 +581,10 @@ def test_cli_queues_option(monkeypatch, capsys):
     started = {}
 
     async def fake_consumer():
-        started["queues"] = worker.QUEUES_OVERRIDE
+        started["queues"] = worker.conf.QUEUES_OVERRIDE
 
     monkeypatch.setattr(worker, "consumer_task", fake_consumer)
-    monkeypatch.setattr(worker, "QUEUES_OVERRIDE", "")
+    monkeypatch.setattr(worker.conf, "QUEUES_OVERRIDE", "")
     cli.main(["worker", "--app", "pytaskq.task_registery:queue", "--queues", "images,default"])
     assert started["queues"] == "images,default"
     with pytest.raises(SystemExit, match="--queues"):

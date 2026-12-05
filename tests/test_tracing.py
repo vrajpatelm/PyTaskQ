@@ -40,7 +40,7 @@ def _reset_globals():
     """OpenTelemetry allows one global provider per process; tests need a fresh one each time."""
     trace._TRACER_PROVIDER_SET_ONCE = Once()
     trace._TRACER_PROVIDER = None
-    for t in (tracing._tracer, tracing._api_tracer, worker.tracer):
+    for t in (tracing._tracer, tracing._api_tracer, worker.runner.tracer):
         if hasattr(t, "_real_tracer"):
             t._real_tracer = None
 
@@ -70,18 +70,18 @@ def hexid(n: int) -> str:
 
 
 async def run_job(r, raw: str, tasks: dict):
-    bak = worker.WORKER_ID
-    worker.WORKER_ID = "test-worker"
+    bak = worker.conf.WORKER_ID
+    worker.conf.WORKER_ID = "test-worker"
     await r.lpush("processing_queue:test-worker", raw)
     pool = ThreadPoolExecutor(max_workers=1)
     sem = asyncio.Semaphore(1)
     await sem.acquire()
     try:
-        with patch.object(worker, "TASKS", tasks):
+        with patch.object(worker.conf, "TASKS", tasks):
             await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, pool)
     finally:
         pool.shutdown(wait=True)
-        worker.WORKER_ID = bak
+        worker.conf.WORKER_ID = bak
 
 
 async def test_request_queue_and_worker_share_one_trace(spans, client, r):

@@ -74,11 +74,11 @@ async def test_handle_task_success_stores_result(r):
 
     task_id = "h-success-001"
     task_json = _task_json(task_id=task_id, task_name="add_numbers", args=[1, 2])
-    worker_id_bak = worker.WORKER_ID
-    worker.WORKER_ID = "test-worker"
+    worker_id_bak = worker.conf.WORKER_ID
+    worker.conf.WORKER_ID = "test-worker"
 
     # Seed: task is in processing_queue (simulating RPOPLPUSH already happened)
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", task_json)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", task_json)
     await r.set("stats:pending", 0)
     await r.set("stats:completed", 0)
     await r.set("stats:processing", 0)
@@ -92,9 +92,8 @@ async def test_handle_task_success_stores_result(r):
     sem = asyncio.Semaphore(5)
     await sem.acquire()
 
-    with patch.object(worker, "redis_client") as mock_rc, \
-         patch.object(worker, "TASKS", fake_tasks):
-        mock_rc.r = r
+    with patch.object(worker.redis_client, "r", r), \
+         patch.object(worker.conf, "TASKS", fake_tasks):
         await worker.handle_task(task_json, sem, loop, None, thread_pool)
 
     thread_pool.shutdown(wait=False)
@@ -107,9 +106,9 @@ async def test_handle_task_success_stores_result(r):
     assert completed == 1
 
     # processing_queue must be cleaned up
-    assert await r.llen(f"processing_queue:{worker.WORKER_ID}") == 0
+    assert await r.llen(f"processing_queue:{worker.conf.WORKER_ID}") == 0
 
-    worker.WORKER_ID = worker_id_bak
+    worker.conf.WORKER_ID = worker_id_bak
 
 
 @pytest.mark.asyncio
@@ -123,9 +122,9 @@ async def test_handle_task_unknown_name_stores_failed(r):
 
     task_id = "h-unknown-002"
     task_json = _task_json(task_id=task_id, task_name="nonexistent_task")
-    worker.WORKER_ID = "test-worker"
+    worker.conf.WORKER_ID = "test-worker"
 
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", task_json)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", task_json)
     await r.set("stats:pending", 0)
     await r.set("stats:failed", 0)
     await r.set("stats:processing", 0)
@@ -135,10 +134,9 @@ async def test_handle_task_unknown_name_stores_failed(r):
     sem = asyncio.Semaphore(5)
     await sem.acquire()
 
-    with patch.object(worker, "redis_client") as mock_rc, \
-         patch.object(worker, "TASKS", {}), \
-         patch.object(worker, "HAND_BACK_FOR", 0):  # empty registry; don't wait for a deploy
-        mock_rc.r = r
+    with patch.object(worker.redis_client, "r", r), \
+         patch.object(worker.conf, "TASKS", {}), \
+         patch.object(worker.conf, "HAND_BACK_FOR", 0):  # empty registry; don't wait for a deploy
         await worker.handle_task(task_json, sem, loop, None, thread_pool)
 
     thread_pool.shutdown(wait=False)
@@ -165,9 +163,9 @@ async def test_handle_task_first_failure_schedules_retry(r):
 
     task_id = "h-retry-003"
     task_json = _task_json(task_id=task_id, task_name="always_fails", retry=0)
-    worker.WORKER_ID = "test-worker"
+    worker.conf.WORKER_ID = "test-worker"
 
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", task_json)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", task_json)
     await r.set("stats:pending", 0)
     await r.set("stats:failed", 0)
     await r.set("stats:delayed", 0)
@@ -180,9 +178,8 @@ async def test_handle_task_first_failure_schedules_retry(r):
     sem = asyncio.Semaphore(5)
     await sem.acquire()
 
-    with patch.object(worker, "redis_client") as mock_rc, \
-         patch.object(worker, "TASKS", fake_tasks):
-        mock_rc.r = r
+    with patch.object(worker.redis_client, "r", r), \
+         patch.object(worker.conf, "TASKS", fake_tasks):
         await worker.handle_task(task_json, sem, loop, None, thread_pool)
 
     thread_pool.shutdown(wait=False)
@@ -209,9 +206,9 @@ async def test_handle_task_third_failure_sends_to_dlq(r):
 
     task_id = "h-dlq-004"
     task_json = _task_json(task_id=task_id, task_name="always_fails", retry=3)
-    worker.WORKER_ID = "test-worker"
+    worker.conf.WORKER_ID = "test-worker"
 
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", task_json)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", task_json)
     await r.set("stats:pending", 0)
     await r.set("stats:failed", 0)
     await r.set("stats:dlq", 0)
@@ -224,9 +221,8 @@ async def test_handle_task_third_failure_sends_to_dlq(r):
     sem = asyncio.Semaphore(5)
     await sem.acquire()
 
-    with patch.object(worker, "redis_client") as mock_rc, \
-         patch.object(worker, "TASKS", fake_tasks):
-        mock_rc.r = r
+    with patch.object(worker.redis_client, "r", r), \
+         patch.object(worker.conf, "TASKS", fake_tasks):
         await worker.handle_task(task_json, sem, loop, None, thread_pool)
 
     thread_pool.shutdown(wait=False)
@@ -259,9 +255,9 @@ async def test_handle_task_enqueues_webhook_on_success(r):
         task_id=task_id, task_name="add_numbers", args=[5, 7],
         on_success_url=webhook_url
     )
-    worker.WORKER_ID = "test-worker"
+    worker.conf.WORKER_ID = "test-worker"
 
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", task_json)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", task_json)
     await r.set("stats:pending", 0)
     await r.set("stats:completed", 0)
     await r.set("stats:processing", 0)
@@ -273,9 +269,8 @@ async def test_handle_task_enqueues_webhook_on_success(r):
     sem = asyncio.Semaphore(5)
     await sem.acquire()
 
-    with patch.object(worker, "redis_client") as mock_rc, \
-         patch.object(worker, "TASKS", fake_tasks):
-        mock_rc.r = r
+    with patch.object(worker.redis_client, "r", r), \
+         patch.object(worker.conf, "TASKS", fake_tasks):
         await worker.handle_task(task_json, sem, loop, None, thread_pool)
 
     thread_pool.shutdown(wait=False)
@@ -301,9 +296,9 @@ async def test_handle_task_no_webhook_when_url_not_set(r):
     task_id = "h-no-webhook-006"
     task_json = _task_json(task_id=task_id, task_name="add_numbers",
                            args=[2, 3], on_success_url=None)
-    worker.WORKER_ID = "test-worker"
+    worker.conf.WORKER_ID = "test-worker"
 
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", task_json)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", task_json)
     await r.set("stats:pending", 0)
     await r.set("stats:completed", 0)
     await r.set("stats:processing", 0)
@@ -315,9 +310,8 @@ async def test_handle_task_no_webhook_when_url_not_set(r):
     sem = asyncio.Semaphore(5)
     await sem.acquire()
 
-    with patch.object(worker, "redis_client") as mock_rc, \
-         patch.object(worker, "TASKS", fake_tasks):
-        mock_rc.r = r
+    with patch.object(worker.redis_client, "r", r), \
+         patch.object(worker.conf, "TASKS", fake_tasks):
         await worker.handle_task(task_json, sem, loop, None, thread_pool)
 
     thread_pool.shutdown(wait=False)
@@ -343,9 +337,9 @@ async def test_processing_queue_always_cleaned_on_failure(r):
 
     task_id = "h-cleanup-007"
     task_json = _task_json(task_id=task_id, task_name="always_fails", retry=3)
-    worker.WORKER_ID = "test-worker"
+    worker.conf.WORKER_ID = "test-worker"
 
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", task_json)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", task_json)
     await r.set("stats:pending", 0)
     await r.set("stats:failed", 0)
     await r.set("stats:dlq", 0)
@@ -358,15 +352,14 @@ async def test_processing_queue_always_cleaned_on_failure(r):
     sem = asyncio.Semaphore(5)
     await sem.acquire()
 
-    with patch.object(worker, "redis_client") as mock_rc, \
-         patch.object(worker, "TASKS", fake_tasks):
-        mock_rc.r = r
+    with patch.object(worker.redis_client, "r", r), \
+         patch.object(worker.conf, "TASKS", fake_tasks):
         await worker.handle_task(task_json, sem, loop, None, thread_pool)
 
     thread_pool.shutdown(wait=False)
 
     # processing_queue must be empty regardless of success/failure
-    pq_len = await r.llen(f"processing_queue:{worker.WORKER_ID}")
+    pq_len = await r.llen(f"processing_queue:{worker.conf.WORKER_ID}")
     assert pq_len == 0, (
         f"processing_queue was NOT cleaned up after failure — "
         f"tasks would re-queue on restart!"

@@ -42,10 +42,10 @@ async def reset_shutdown_event():
     This fixture resets it before EVERY test in this file.
     """
     import pytaskq.worker as worker
-    worker.shutdown_event.clear()   # reset to "not set"
-    worker.active_tasks.clear()     # empty the tracking set
+    worker.state.shutdown_event.clear()   # reset to "not set"
+    worker.run.active_tasks.clear()     # empty the tracking set
     yield
-    worker.shutdown_event.clear()   # clean up after test too
+    worker.state.shutdown_event.clear()   # clean up after test too
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -66,10 +66,10 @@ async def test_shutdown_event_stops_consumer_loop(r):
 
     async def run_loop_until_shutdown():
         """Mimics the inner part of consumer_task's main loop."""
-        while not worker.shutdown_event.is_set():
+        while not worker.state.shutdown_event.is_set():
             # Simulate the brpoplpush with timeout=2 behavior
             # If shutdown is set, we should exit this iteration quickly
-            if worker.shutdown_event.is_set():
+            if worker.state.shutdown_event.is_set():
                 break
             await asyncio.sleep(0.1)  # yield to event loop
 
@@ -78,7 +78,7 @@ async def test_shutdown_event_stops_consumer_loop(r):
 
         # Set shutdown after 200ms
         await asyncio.sleep(0.2)
-        worker.shutdown_event.set()
+        worker.state.shutdown_event.set()
 
         # Loop must exit within 1 second
         try:
@@ -95,7 +95,7 @@ async def test_shutdown_event_is_initially_clear():
     EXPECT:   shutdown_event is NOT set (worker should not exit immediately)
     """
     import pytaskq.worker as worker
-    assert not worker.shutdown_event.is_set(), (
+    assert not worker.state.shutdown_event.is_set(), (
         "shutdown_event was already set at startup — worker would exit immediately!"
     )
 
@@ -120,19 +120,19 @@ async def test_active_tasks_tracks_running_coroutines():
         await completion_event.wait()  # blocks until we signal it
 
     task = asyncio.create_task(slow_task())
-    worker.active_tasks.add(task)
-    task.add_done_callback(worker.active_tasks.discard)
+    worker.run.active_tasks.add(task)
+    task.add_done_callback(worker.run.active_tasks.discard)
 
     # While running: should be in active_tasks
     await asyncio.sleep(0)  # yield so task starts
-    assert task in worker.active_tasks, "Task should be tracked while running"
+    assert task in worker.run.active_tasks, "Task should be tracked while running"
 
     # Signal the task to finish, then await it to guarantee the done callback fires
     completion_event.set()
     await task   # wait for the task itself — done callback is guaranteed to run before this returns
 
     # After done: should be removed automatically by add_done_callback(active_tasks.discard)
-    assert task not in worker.active_tasks, "Task should be discarded after completion"
+    assert task not in worker.run.active_tasks, "Task should be discarded after completion"
 
 
 @pytest.mark.asyncio
@@ -155,18 +155,18 @@ async def test_gather_waits_for_all_active_tasks():
     # Simulate 3 in-flight tasks with different completion times
     for i, delay in enumerate([0.1, 0.2, 0.3]):
         task = asyncio.create_task(slow_task(delay, i))
-        worker.active_tasks.add(task)
-        task.add_done_callback(worker.active_tasks.discard)
+        worker.run.active_tasks.add(task)
+        task.add_done_callback(worker.run.active_tasks.discard)
 
     # Drain (what happens after the while loop exits)
-    if worker.active_tasks:
-        await asyncio.gather(*worker.active_tasks, return_exceptions=True)
+    if worker.run.active_tasks:
+        await asyncio.gather(*worker.run.active_tasks, return_exceptions=True)
 
     # All 3 must have completed
     assert sorted(results) == [0, 1, 2], (
         f"Not all tasks completed before gather returned. Got: {results}"
     )
-    assert len(worker.active_tasks) == 0, "active_tasks should be empty after drain"
+    assert len(worker.run.active_tasks) == 0, "active_tasks should be empty after drain"
 
 
 @pytest.mark.asyncio
@@ -193,12 +193,12 @@ async def test_gather_continues_despite_one_task_failing():
     tasks_to_run = [good_task(1), bad_task(), good_task(2)]
     for coro in tasks_to_run:
         task = asyncio.create_task(coro)
-        worker.active_tasks.add(task)
-        task.add_done_callback(worker.active_tasks.discard)
+        worker.run.active_tasks.add(task)
+        task.add_done_callback(worker.run.active_tasks.discard)
 
     # Drain with return_exceptions=True — must not raise
     try:
-        await asyncio.gather(*worker.active_tasks, return_exceptions=True)
+        await asyncio.gather(*worker.run.active_tasks, return_exceptions=True)
     except Exception as e:
         pytest.fail(f"gather raised an exception — good tasks were abandoned: {e}")
 

@@ -34,13 +34,13 @@ async def test_a_job_whose_cpu_pool_broke_goes_back_to_the_front_of_its_queue_un
 
 async def test_a_rate_limited_job_that_lost_its_turn_while_waiting_for_a_thread_waits_for_the_next(env):
     r = env
-    turns, started = worker.limit_key("turns", "call"), worker.limit_key("started", "call")
-    worker._rate_go["late"] = (time.monotonic() - 0.5, 1.0, "call", "1/s")    # its "go" came 0.5 s ago
+    turns, started = worker.admission.limit_key("turns", "call"), worker.admission.limit_key("started", "call")
+    worker.run.rate_go["late"] = (time.monotonic() - 0.5, 1.0, "call", "1/s")    # its "go" came 0.5 s ago
     # Meanwhile another job really started: the 1/s limit now counts from that start.
     assert await r.eval(worker.RATE_SCRIPT, 2, turns, started, "", "1.0", "other", "", "confirm") == "go"
-    with pytest.raises(worker.WaitInDelayedSet) as waits:
-        await worker._confirm_turn(r, "late")
+    with pytest.raises(worker.admission.WaitInDelayedSet) as waits:
+        await worker.admission.confirm_turn(r, "late")
     wait = waits.value
     assert 0.5 <= wait.due - time.time() <= 1.05, "its new turn is a full gap after the other start"
     assert wait.changes == {"rate_slot": wait.due} and "rate_limit=1/s" in wait.note
-    assert "late" not in worker._rate_go, "its old 'go' is used up"
+    assert "late" not in worker.run.rate_go, "its old 'go' is used up"

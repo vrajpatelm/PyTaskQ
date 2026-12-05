@@ -63,23 +63,23 @@ async def real(redis_url):
     with patch.object(settings, "REDIS_URL", redis_url):
         r = redis_client.make_client()
     await r.flushdb()
-    bak = worker.WORKER_ID, list(worker.QUEUES)
-    worker.WORKER_ID = "test-worker"
-    worker._scanned_legacy = True
+    bak = worker.conf.WORKER_ID, list(worker.conf.QUEUES)
+    worker.conf.WORKER_ID = "test-worker"
+    worker.leader._scanned_legacy = True
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
         yield r
-    worker.WORKER_ID, worker.QUEUES = bak
+    worker.conf.WORKER_ID, worker.conf.QUEUES = bak
     await r.aclose()
 
 
 @pytest.fixture
 def env(r):
-    bak = worker.WORKER_ID, list(worker.QUEUES)
-    worker.WORKER_ID = "test-worker"
-    worker._scanned_legacy = True
+    bak = worker.conf.WORKER_ID, list(worker.conf.QUEUES)
+    worker.conf.WORKER_ID = "test-worker"
+    worker.leader._scanned_legacy = True
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
         yield r
-    worker.WORKER_ID, worker.QUEUES = bak
+    worker.conf.WORKER_ID, worker.conf.QUEUES = bak
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ async def client(r):
 
 async def pop(r, queues=("default",)):
     keys = worker.pop_keys(list(queues))
-    return await pop_one(r, worker._processing_key(), *keys)
+    return await pop_one(r, worker.conf.processing_key(), *keys)
 
 
 async def run_one(r, tasks, queues=("default",), cpu_pool=None, io_pool=None):
@@ -100,7 +100,7 @@ async def run_one(r, tasks, queues=("default",), cpu_pool=None, io_pool=None):
     assert raw, "nothing to pop"
     sem = asyncio.Semaphore(1)
     await sem.acquire()
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), cpu_pool, io_pool or ThreadPoolExecutor(2))
     return json.loads(raw)["task_id"]
 
@@ -112,7 +112,7 @@ async def run_one(r, tasks, queues=("default",), cpu_pool=None, io_pool=None):
 def test_d1_connections_have_a_read_timeout_above_the_idle_wait():
     opts = redis_client.socket_options()
     assert opts["socket_timeout"] == 15 and opts["socket_keepalive"] is True
-    assert worker.IDLE_WAIT <= opts["socket_timeout"] - 2
+    assert worker.lifecycle.IDLE_WAIT <= opts["socket_timeout"] - 2
     with patch.object(settings, "REDIS_SOCKET_TIMEOUT", 4):
         assert redis_client.idle_wait() == 2.0            # follows a low timeout down
     with patch.object(settings, "REDIS_SOCKET_TIMEOUT", 1):
@@ -125,7 +125,7 @@ async def test_d1_an_idle_wait_on_real_redis_is_quiet_and_wakes_at_once(real, ca
     """Real Redis, the real 5 s IDLE_WAIT: no TimeoutError (redis-py 8's default socket timeout is 5 s)."""
     r = real
     began = time.monotonic()
-    await worker._wait_for_work(["default"])                 # nothing comes: the full wait
+    await worker.lifecycle._wait_for_work(["default"])                 # nothing comes: the full wait
     assert 4.5 < time.monotonic() - began < 6.5
     assert "TimeoutError" not in caplog.text
 
@@ -134,7 +134,7 @@ async def test_d1_an_idle_wait_on_real_redis_is_quiet_and_wakes_at_once(real, ca
         await queueing.enqueue(r, queueing.new_payload("ok", [1]))
     asyncio.create_task(soon())
     began = time.monotonic()
-    await worker._wait_for_work(["default"])
+    await worker.lifecycle._wait_for_work(["default"])
     assert time.monotonic() - began < 0.6, "a new job wakes the worker"
 
 
@@ -144,7 +144,7 @@ async def test_d1_a_timed_out_idle_wait_counts_as_no_work(env):
     async def times_out(*a, **k):
         raise RedisTimeoutError("Timeout reading from socket")
     with patch.object(env, "blpop", times_out):
-        await worker._wait_for_work(["default"])            # no exception: the main loop doesn't back off
+        await worker.lifecycle._wait_for_work(["default"])            # no exception: the main loop doesn't back off
 
 
 async def test_d2_a_silent_connection_fails_within_the_socket_timeout():
@@ -166,26 +166,26 @@ async def test_d2_a_silent_connection_fails_within_the_socket_timeout():
 
 
 def test_d2_the_heartbeat_notices_a_stuck_event_loop_connection():
-    heart = worker._Heartbeat()
+    heart = worker.heartbeat.Heartbeat()
     calls = []
 
     class Loop:
         def call_soon_threadsafe(self, fn):
             calls.append(fn.__name__)
     now = time.monotonic()
-    with patch.object(worker, "_event_loop", Loop()), patch.object(worker, "_loop_tick", now):
-        with patch.object(worker, "_redis_ok_at", now - 10):
+    with patch.object(worker.run, "event_loop", Loop()), patch.object(worker.run, "loop_tick", now):
+        with patch.object(worker.run, "redis_ok_at", now - 10):
             assert heart._redis_watchdog() is True and calls == []
-        with patch.object(worker, "_redis_ok_at", now - worker.REDIS_STALL - 1):
-            assert heart._redis_watchdog() is True and calls == ["_reopen_connections"]
-        with patch.object(worker, "_redis_ok_at", now - worker.REDIS_STALL * 3 - 1):
+        with patch.object(worker.run, "redis_ok_at", now - worker.heartbeat.REDIS_STALL - 1):
+            assert heart._redis_watchdog() is True and calls == ["reopen_connections"]
+        with patch.object(worker.run, "redis_ok_at", now - worker.heartbeat.REDIS_STALL * 3 - 1):
             assert heart._redis_watchdog() is False, "stops heartbeating, so the fleet takes over its jobs"
             assert calls[-1] == "_stop_stalled_worker"
     # A loop blocked by a task is the other watchdog's business: no action here.
     calls.clear()
-    with patch.object(worker, "_event_loop", Loop()), patch.object(worker, "_loop_tick", now - 60), \
-         patch.object(worker, "_redis_ok_at", now - 1000):
-        assert worker._Heartbeat()._redis_watchdog() is True and calls == []
+    with patch.object(worker.run, "event_loop", Loop()), patch.object(worker.run, "loop_tick", now - 60), \
+         patch.object(worker.run, "redis_ok_at", now - 1000):
+        assert worker.heartbeat.Heartbeat()._redis_watchdog() is True and calls == []
 
 
 def test_e5_sentinel_gives_the_primary_its_own_timeouts():
@@ -241,7 +241,7 @@ async def test_e1_sys_exit_or_keyboardinterrupt_in_a_task_fails_the_job_not_the_
     assert bad["status"] == "DeadLetter"
     assert "TaskExited" in bad["error"] and ("sys.exit(3)" in bad["error"] or "KeyboardInterrupt" in bad["error"])
     assert await r.hget("task:good", "status") == "Success", "the worker carried on"
-    assert await r.llen(worker._processing_key()) == 0
+    assert await r.llen(worker.conf.processing_key()) == 0
 
 
 async def test_e1_cpu_task_calling_sys_exit_fails_and_the_process_is_kept(env, cpu_pool):
@@ -313,7 +313,7 @@ async def test_e2_text_redis_cant_store_is_cleaned_not_stuck(real, kind):
     else:
         assert info["status"] == "RetryScheduled", "its retry is scheduled, as max_retries says"
         assert "\\udcff.txt" in info["error"]
-    assert await r.llen(worker._processing_key()) == 0, "nothing left to run again on every restart"
+    assert await r.llen(worker.conf.processing_key()) == 0, "nothing left to run again on every restart"
 
 
 async def test_e2_any_outcome_that_cant_be_saved_becomes_a_dead_letter(env):
@@ -321,11 +321,11 @@ async def test_e2_any_outcome_that_cant_be_saved_becomes_a_dead_letter(env):
     r = env
     tasks = {"t": {"handler": lambda: "fine", "type": "io", "max_retries": 3}}
     await queueing.enqueue(r, queueing.new_payload("t", [], task_id="n1"))
-    with patch.object(worker, "_storable_result", side_effect=RuntimeError("cannot encode this")):
+    with patch.object(worker.runner, "_storable_result", side_effect=RuntimeError("cannot encode this")):
         await run_one(r, tasks)
     info = await r.hgetall("task:n1")
     assert info["status"] == "DeadLetter" and "couldn't save this job's outcome" in info["error"]
-    assert await r.llen(worker._processing_key()) == 0
+    assert await r.llen(worker.conf.processing_key()) == 0
 
 
 @pytest.mark.parametrize("name", ["wrapped_async", "wrapped_async_default"])
@@ -517,12 +517,12 @@ async def test_e4_a_lost_failure_reply_records_one_dead_letter(redis_url, tmp_pa
         with patch.object(settings, "REDIS_URL", f"redis://127.0.0.1:{proxy.port}/5"):
             r = redis_client.make_client()
         await r.flushdb()
-        bak = worker.WORKER_ID
-        worker.WORKER_ID = "e4"
+        bak = worker.conf.WORKER_ID
+        worker.conf.WORKER_ID = "e4"
         with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
             await queueing.enqueue(r, queueing.new_payload("bad", [], task_id="f1"))
             await run_one(r, {"bad": {"handler": lambda: 1 / 0, "type": "io", "max_retries": 0}})
-        worker.WORKER_ID = bak
+        worker.conf.WORKER_ID = bak
         assert proxy.dropped == 1
         assert await r.llen("dlq") == 1 and await r.get("stats:failed") == "1"
         assert await r.hget("task:f1", "status") == "DeadLetter"
@@ -539,12 +539,12 @@ async def test_e4_a_lost_success_reply_counts_once(redis_url):
         with patch.object(settings, "REDIS_URL", f"redis://127.0.0.1:{proxy.port}/6"):
             r = redis_client.make_client()
         await r.flushdb()
-        bak = worker.WORKER_ID
-        worker.WORKER_ID = "e4"
+        bak = worker.conf.WORKER_ID
+        worker.conf.WORKER_ID = "e4"
         with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
             await queueing.enqueue(r, queueing.new_payload("ok", [], task_id="s1"))
             await run_one(r, {"ok": {"handler": lambda: "fine", "type": "io", "max_retries": 0}})
-        worker.WORKER_ID = bak
+        worker.conf.WORKER_ID = bak
         assert proxy.dropped == 1
         assert await r.get("stats:completed") == "1" and await r.hget("task:s1", "status") == "Success"
         await r.aclose()
@@ -559,7 +559,7 @@ async def test_e6_a_second_container_with_the_same_name_doesnt_take_the_first_on
     await queueing.enqueue(r, queueing.new_payload("echo", [1], task_id="busy"))
     await pop(r)                                          # the first container is running it
     await r.zadd("active_workers", {"test-worker": clock.now() + 25})
-    await r.hset("worker:test-worker", mapping={"hostname": worker.HOSTNAME, "pid": os.getpid(),
+    await r.hset("worker:test-worker", mapping={"hostname": worker.conf.HOSTNAME, "pid": os.getpid(),
                                                 "boot_id": "first-container"})
 
     async def first_keeps_beating():
@@ -568,12 +568,12 @@ async def test_e6_a_second_container_with_the_same_name_doesnt_take_the_first_on
             await r.zadd("active_workers", {"test-worker": clock.now() + 31})
     beating = asyncio.create_task(first_keeps_beating())
     try:
-        with patch.object(worker, "_boot_file", lambda: str(tmp_path / "boot")):   # its own filesystem: no file
+        with patch.object(worker.lifecycle, "_boot_file", lambda: str(tmp_path / "boot")):   # its own filesystem: no file
             with pytest.raises(SystemExit, match="Another worker named 'test-worker'"):
-                await worker._claim_name(r)
+                await worker.lifecycle._claim_name(r)
     finally:
         beating.cancel()
-    assert await r.llen(worker._processing_key()) == 1, "the first one's job wasn't touched"
+    assert await r.llen(worker.conf.processing_key()) == 1, "the first one's job wasn't touched"
 
 
 async def test_e6_the_same_container_restarting_continues_at_once(env, tmp_path):
@@ -582,13 +582,13 @@ async def test_e6_the_same_container_restarting_continues_at_once(env, tmp_path)
     boot = tmp_path / "boot"
     boot.write_text("previous-run")                      # written by this container's previous run
     await r.zadd("active_workers", {"test-worker": clock.now() + 25})
-    await r.hset("worker:test-worker", mapping={"hostname": worker.HOSTNAME, "pid": os.getpid(),
+    await r.hset("worker:test-worker", mapping={"hostname": worker.conf.HOSTNAME, "pid": os.getpid(),
                                                 "boot_id": "previous-run"})
-    with patch.object(worker, "_boot_file", lambda: str(boot)):
+    with patch.object(worker.lifecycle, "_boot_file", lambda: str(boot)):
         began = time.monotonic()
-        await worker._claim_name(r)
+        await worker.lifecycle._claim_name(r)
     assert time.monotonic() - began < 1
-    assert boot.read_text() == worker.BOOT_ID, "the next restart will recognise this run"
+    assert boot.read_text() == worker.conf.BOOT_ID, "the next restart will recognise this run"
 
 
 async def _dead_letter(r, task_id, **fields):
@@ -808,15 +808,15 @@ async def test_d10_cron_ticks_for_a_paused_queue_are_skipped_not_piled_up(env):
     r = env
     t0 = 1_800_000_000.0 - (1_800_000_000.0 % 60)
     tasks = {"every_minute": {"handler": lambda: 1, "type": "io", "cron": "* * * * *", "max_retries": 0}}
-    with patch.object(worker, "TASKS", tasks):
-        await worker.run_due_cron_jobs(now=t0 + 1)       # first tick: seen
+    with patch.object(worker.conf, "TASKS", tasks):
+        await worker.leader.run_due_cron_jobs(now=t0 + 1)       # first tick: seen
         await queueing.pause_queue(r, "default")
         for minute in range(1, 6):
-            await worker.run_due_cron_jobs(now=t0 + 60 * minute + 1)
+            await worker.leader.run_due_cron_jobs(now=t0 + 60 * minute + 1)
         assert await r.llen(queueing.queue_key("default")) == 1, "only the tick before the pause"
-        assert await r.hget(worker.CRON_SKIPPED_KEY, "every_minute") == "5"
+        assert await r.hget(worker.leader.CRON_SKIPPED_KEY, "every_minute") == "5"
         await queueing.resume_queue(r, "default")
-        await worker.run_due_cron_jobs(now=t0 + 60 * 6 + 1)
+        await worker.leader.run_due_cron_jobs(now=t0 + 60 * 6 + 1)
     assert await r.llen(queueing.queue_key("default")) == 2, "after resume: the next tick only"
 
 
@@ -996,13 +996,13 @@ async def _drain(r, q, rounds=50):
     for _ in range(rounds):
         raw = await pop(r)
         if not raw:
-            await worker._promote_due_tasks(now=time.time() + 3600)
+            await worker.leader._promote_due_tasks(now=time.time() + 3600)
             raw = await pop(r)
             if not raw:
                 return
         sem = asyncio.Semaphore(1)
         await sem.acquire()
-        with patch.object(worker, "TASKS", q.TASKS):
+        with patch.object(worker.conf, "TASKS", q.TASKS):
             await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, ThreadPoolExecutor(2))
 
 
@@ -1323,7 +1323,7 @@ async def test_w7_the_sweep_counts_a_step_whose_worker_stopped_before_telling_th
 
         async def died(*a, **k):
             pass                                   # the worker died right after saving the job
-        with patch.object(worker, "_workflow_step", died):
+        with patch.object(worker.runner, "_workflow_step", died):
             await _drain(r, q)
         assert (await q.workflow_status(wf_id))["status"] == "Running"
         assert (await r.hget(queueing.task_key(f"{wf_id}.0.0"), "status")) == "Success"

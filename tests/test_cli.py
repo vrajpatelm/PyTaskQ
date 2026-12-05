@@ -62,14 +62,14 @@ def test_worker_flags_are_applied(app_module, monkeypatch):
     called = {}
 
     async def fake_consumer():
-        called["cpu"], called["io"], called["timeout"] = worker.CPU_WORKERS, worker.IO_WORKERS, worker.TASK_TIMEOUT
-        called["has_task"] = "hourly" in worker.TASKS
+        called["cpu"], called["io"], called["timeout"] = worker.conf.CPU_WORKERS, worker.conf.IO_WORKERS, worker.conf.TASK_TIMEOUT
+        called["has_task"] = "hourly" in worker.conf.TASKS
 
     monkeypatch.setattr(worker, "consumer_task", fake_consumer)
-    monkeypatch.setattr(worker, "CPU_WORKERS", worker.CPU_WORKERS)
-    monkeypatch.setattr(worker, "IO_WORKERS", worker.IO_WORKERS)
-    monkeypatch.setattr(worker, "TASK_TIMEOUT", worker.TASK_TIMEOUT)
-    monkeypatch.setattr(worker, "TASKS", {})
+    monkeypatch.setattr(worker.conf, "CPU_WORKERS", worker.conf.CPU_WORKERS)
+    monkeypatch.setattr(worker.conf, "IO_WORKERS", worker.conf.IO_WORKERS)
+    monkeypatch.setattr(worker.conf, "TASK_TIMEOUT", worker.conf.TASK_TIMEOUT)
+    monkeypatch.setattr(worker.conf, "TASKS", {})
     cli.main(["worker", "--app", "myjobs:queue", "--cpu-workers", "2", "--io-workers", "3", "--timeout", "9"])
     assert called == {"cpu": 2, "io": 3, "timeout": 9.0, "has_task": True}
 

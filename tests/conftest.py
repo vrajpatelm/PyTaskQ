@@ -34,17 +34,15 @@ async def r():
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def reset_worker_globals():
+async def reset_worker_run():
     """Start every test with a clean worker: the same reset the worker does when it starts."""
     import asyncio
     import pytaskq.worker as worker
     from pytaskq.core import pressure
-    worker.reset_run_state()
-    worker.shutdown_event = asyncio.Event()    # owned by the caller (signals), so not part of a run's state
+    worker.run.reset()
+    worker.state.shutdown_event = asyncio.Event()    # owned by the caller (signals), so not part of a run's state
     pressure._pending.clear()
     yield
     pressure._pending.clear()
-    worker.shutdown_event.clear()
-    worker._hard_stop.clear()
-    worker.active_tasks.clear()
-    worker.EXIT_CODE = worker.THREADS_LEFT_RUNNING = 0
+    worker.state.shutdown_event.clear()
+    worker.run.reset()

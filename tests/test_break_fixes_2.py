@@ -26,13 +26,13 @@ from tests.popping import pop_one  # noqa: E402
 
 @pytest.fixture
 def env(r):
-    bak = worker.WORKER_ID
-    worker.WORKER_ID = "test-worker"
-    worker._scanned_legacy = True
+    bak = worker.conf.WORKER_ID
+    worker.conf.WORKER_ID = "test-worker"
+    worker.leader._scanned_legacy = True
     redis_health.reset_marker_state()
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
         yield r
-    worker.WORKER_ID = bak
+    worker.conf.WORKER_ID = bak
     redis_health.reset_marker_state()
 
 
@@ -57,7 +57,7 @@ async def handle(raw, tasks):
     sem = asyncio.Semaphore(1)
     await sem.acquire()
     from concurrent.futures import ThreadPoolExecutor
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, ThreadPoolExecutor(2))
 
 
@@ -89,7 +89,7 @@ async def test_c1_worker_starts_when_its_bookkeeping_cant_be_written(env, caplog
     r = env
     with patch.object(r, "hset", AsyncMock(side_effect=OOM)), \
          patch.object(redis_health, "memory", AsyncMock(return_value=FULL)):
-        assert await worker._startup("") is True
+        assert await worker.lifecycle._startup("") is True
     assert "Redis is out of memory" in caplog.text and "Starting anyway" in caplog.text
 
 
@@ -107,7 +107,7 @@ async def test_c1_a_running_job_waits_out_a_full_redis(env, caplog):
             raise OOM
         return await real(src, *a, **k)
     real_sleep = asyncio.sleep
-    with patch.object(r, "eval", side_effect=ev), patch.object(worker.asyncio, "sleep", lambda s: real_sleep(0)):
+    with patch.object(r, "eval", side_effect=ev), patch.object(asyncio, "sleep", lambda s: real_sleep(0)):
         await handle(raw, {"ok": {"handler": lambda: 1, "type": "io"}})
     assert await r.hget("task:full", "status") == "Success"
     assert "Redis is out of memory" in caplog.text
@@ -150,7 +150,7 @@ async def test_c2_worker_and_performance_page_warn(env, caplog):
     r = env
     lru = {"used_bytes": 10, "max_bytes": 100, "percent": 10, "policy": "allkeys-lru"}
     with patch.object(redis_health, "memory", AsyncMock(return_value=lru)):
-        await worker._check_redis_setup(r)
+        await worker.lifecycle._check_redis_setup(r)
         from pytaskq.services import performance
         report = await performance.build_report([])
     assert "maxmemory-policy is 'allkeys-lru'" in caplog.text
@@ -186,7 +186,7 @@ async def test_c3_webhook_failure_after_success_doesnt_rerun_the_job(env):
         return await real(rr, payload, *a, **k)
     real_sleep = asyncio.sleep
     with patch.object(queueing, "enqueue", side_effect=flaky), \
-         patch.object(worker.asyncio, "sleep", lambda s: real_sleep(0)):
+         patch.object(asyncio, "sleep", lambda s: real_sleep(0)):
         await handle(raw, {"echo": {"handler": lambda x: runs.append(x) or x, "type": "io"}})
     assert runs == [7] and await r.hget("task:c3", "status") == "Success"
     assert not await r.get("stats:failed")
@@ -325,11 +325,11 @@ async def test_c6_promoted_and_recovered_jobs_bring_their_queue_back(env):
     r = env
     await queueing.enqueue(r, queueing.new_payload("x", task_id="s1", queue="later"), delay_seconds=1)
     await r.srem(queueing.QUEUES_KEY, "later")
-    await worker._promote_due_tasks(now=time.time() + 5)
+    await worker.leader._promote_due_tasks(now=time.time() + 5)
     assert await r.sismember(queueing.QUEUES_KEY, "later")
     await r.srem(queueing.QUEUES_KEY, "later")
     await r.rpoplpush("queue:later:default", "processing_queue:gone")
-    await worker._recover_worker("gone", "test")
+    await worker.recovery.recover_worker("gone", "test")
     assert await r.sismember(queueing.QUEUES_KEY, "later")
 
 
@@ -398,19 +398,19 @@ def test_c9_dead_pooled_connections_are_retried():
 async def test_c10_wrong_password_stops_the_worker(env, caplog):
     r = env
     with patch.object(r, "ping", AsyncMock(side_effect=redis_errors.AuthenticationError("invalid password"))):
-        assert await asyncio.wait_for(worker._startup(""), 3) is False     # (0.4.1 retried forever)
-    assert worker.EXIT_CODE == 1 and "Redis refused this worker" in caplog.text
-    worker.EXIT_CODE = 0
+        assert await asyncio.wait_for(worker.lifecycle._startup(""), 3) is False     # (0.4.1 retried forever)
+    assert worker.run.exit_code == 1 and "Redis refused this worker" in caplog.text
+    worker.run.exit_code = 0
 
 
 async def test_c10_stopping_during_startup_doesnt_claim_it_started(env, caplog):
     r = env
     caplog.set_level(logging.INFO, logger="worker")
     with patch.object(r, "ping", AsyncMock(side_effect=redis_errors.ConnectionError("refused"))), \
-         patch.object(worker, "QUEUES", ["default"]):
+         patch.object(worker.conf, "QUEUES", ["default"]):
         task = asyncio.create_task(worker.consumer_task())
         await asyncio.sleep(0.2)
-        worker.shutdown_event.set()
+        worker.state.shutdown_event.set()
         await asyncio.wait_for(task, 10)
     assert "stopped before it started" in caplog.text
     assert "started and ready" not in caplog.text

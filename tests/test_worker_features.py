@@ -27,25 +27,25 @@ from pytaskq.core import queueing
 @pytest.fixture
 def env(r):
     """Patch the worker onto fakeredis and give it a predictable id."""
-    bak = worker.WORKER_ID
-    worker.WORKER_ID = "test-worker"
+    bak = worker.conf.WORKER_ID
+    worker.conf.WORKER_ID = "test-worker"
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
         yield r
-    worker.WORKER_ID = bak
+    worker.conf.WORKER_ID = bak
 
 
 async def run(r, tasks: dict, payload: dict):
     """Simulate a pop + handle_task for one payload."""
     raw = json.dumps(payload)
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", raw)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", raw)
     pool = ThreadPoolExecutor(max_workers=2)
     sem = asyncio.Semaphore(1)
     await sem.acquire()
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, pool)
     pool.shutdown(wait=True)
     assert sem._value == 1, "semaphore must always be released"
-    assert await r.llen(f"processing_queue:{worker.WORKER_ID}") == 0
+    assert await r.llen(f"processing_queue:{worker.conf.WORKER_ID}") == 0
     return await r.hgetall(f"task:{payload['task_id']}")
 
 
@@ -148,7 +148,7 @@ async def test_retry_keeps_priority_and_updates_payload(env):
     assert meta["payload"] == retry_raw, "status hash must track the retry payload (enables cancel)"
 
     # The scheduler puts it back on the HIGH queue
-    moved = await worker._promote_due_tasks(now=time.time() + 60)
+    moved = await worker.leader._promote_due_tasks(now=time.time() + 60)
     assert moved == 1
     assert await r.llen("queue:high") == 1
 
@@ -188,7 +188,7 @@ async def test_unknown_task_error_lists_registered_tasks(env):
     def known():
         pass
 
-    with patch.object(worker, "HAND_BACK_FOR", 0):       # UNKNOWN_TASK_WAIT=0: fail at once
+    with patch.object(worker.conf, "HAND_BACK_FOR", 0):       # UNKNOWN_TASK_WAIT=0: fail at once
         meta = await run(env, q.TASKS, queueing.new_payload("ghost"))
     assert meta["status"] == "RetryScheduled"
     assert "'ghost' is not registered" in meta["error"]
@@ -199,7 +199,7 @@ async def test_invalid_payload_becomes_a_dead_letter(env):
     """0.4.1 (B11): kept in the DLQ with its text, under its own id; never written over a real job's record."""
     r = env
     raw = json.dumps({"task_id": "bad-1"})  # missing task_name / args
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", raw)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", raw)
     sem = asyncio.Semaphore(1)
     await sem.acquire()
     await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, None)
@@ -209,7 +209,7 @@ async def test_invalid_payload_becomes_a_dead_letter(env):
     meta = await r.hgetall(f"task:{entry['task_id']}")
     assert meta["status"] == "DeadLetter" and "task_name" in meta["error"]
     assert int(await r.get("stats:failed")) == 1
-    assert await r.llen(f"processing_queue:{worker.WORKER_ID}") == 0
+    assert await r.llen(f"processing_queue:{worker.conf.WORKER_ID}") == 0
 
 
 async def test_webhook_followup_is_counted_as_waiting(env):
@@ -230,15 +230,15 @@ async def test_webhook_followup_is_counted_as_waiting(env):
 
 
 def test_set_tasks_always_includes_webhook_task():
-    bak = dict(worker.TASKS)
+    bak = dict(worker.conf.TASKS)
     try:
-        worker.TASKS.clear()
+        worker.conf.TASKS.clear()
         worker.set_tasks({"x": {"handler": print, "type": "io"}}, app_name="demo:queue")
-        assert "_deliver_webhook" in worker.TASKS
-        assert worker.APP_NAME == "demo:queue"
+        assert "_deliver_webhook" in worker.conf.TASKS
+        assert worker.conf.APP_NAME == "demo:queue"
     finally:
-        worker.TASKS.clear()
-        worker.TASKS.update(bak)
+        worker.conf.TASKS.clear()
+        worker.conf.TASKS.update(bak)
 
 
 async def test_scheduled_task_becomes_queued_when_due(env):
@@ -246,8 +246,8 @@ async def test_scheduled_task_becomes_queued_when_due(env):
     payload = queueing.new_payload("anything")
     await queueing.enqueue(r, payload, delay_seconds=10)
     assert await r.hget(f"task:{payload['task_id']}", "status") == "Scheduled"
-    assert await worker._promote_due_tasks(now=time.time()) == 0
-    assert await worker._promote_due_tasks(now=time.time() + 11) == 1
+    assert await worker.leader._promote_due_tasks(now=time.time()) == 0
+    assert await worker.leader._promote_due_tasks(now=time.time() + 11) == 1
     assert await r.hget(f"task:{payload['task_id']}", "status") == "Queued"
     overview = await queueing.queue_overview(r)
     assert (overview["delayed"], overview["waiting"]) == (0, 1)
@@ -261,7 +261,7 @@ async def test_sweeper_recovers_and_updates_status(env):
     await r.zadd("active_workers", {"dead-1": time.time() - 1})
     await r.hset("worker:dead-1", "hostname", "gone")
 
-    assert await worker._sweep_dead_workers() == 1
+    assert await worker.leader._sweep_dead_workers() == 1
     meta = await r.hgetall(f"task:{payload['task_id']}")
     assert meta["status"] == "Queued" and meta["priority"] == "default"   # keeps its priority
     assert "dead-1" in meta["note"]
@@ -279,10 +279,10 @@ async def test_cron_scheduler_records_status(env):
     def tick():
         pass
 
-    with patch.object(worker, "TASKS", q.TASKS), \
-         patch.object(worker.asyncio, "sleep", side_effect=asyncio.CancelledError):
+    with patch.object(worker.conf, "TASKS", q.TASKS), \
+         patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError):
         with pytest.raises(asyncio.CancelledError):
-            await worker.cron_scheduler()
+            await worker.leader.cron_scheduler()
 
     assert await r.llen("queue:low") == 1
     tid = json.loads(await r.lindex("queue:low", 0))["task_id"]
