@@ -231,7 +231,7 @@ def test_cpu_processes_exit_when_their_worker_is_killed():
 # ═════════════════════════════════════════════════════════════════════════════
 
 async def _rate(r, now, gap, task_id, slot=""):
-    return await r.eval(worker.RATE_SCRIPT, 2, "limit:turns:t", "limit:started:t", repr(now), repr(gap), task_id,
+    return await r.eval(worker.RATE_SCRIPT, 3, "limit:turns:t", "limit:started:t", "limit:started_by:t", repr(now), repr(gap), task_id,
                         slot)
 
 

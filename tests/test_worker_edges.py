@@ -275,11 +275,12 @@ async def test_a_job_that_lost_its_rate_turn_by_a_moment_waits_in_place_and_star
     r = env
     turns, started = worker.admission.limit_key("turns", "call"), worker.admission.limit_key("started", "call")
     worker.run.rate_go["mine"] = (time.monotonic() - 0.5, 0.2, "call", "5/s")     # its "go" came 0.5 s ago
-    assert await r.eval(worker.RATE_SCRIPT, 2, turns, started, "", "0.2", "other", "", "confirm") == "go"
+    assert await r.eval(worker.RATE_SCRIPT, 3, turns, started, worker.admission.limit_key("started_by", "call"), "", "0.2", "other", "", "confirm") == "go"
     began = time.monotonic()
     await worker.admission.confirm_turn(r, "mine")          # its new turn is 0.2 s away: no trip to the delayed set
     assert time.monotonic() - began >= 0.15, "it waited for its turn"
-    assert (await r.get(started)).split()[1] == "mine", "and its start is the latest"
+    assert (await r.get(worker.admission.limit_key("started_by", "call"))).split()[1] == "mine", \
+        "and its start is the latest"
 
 
 async def test_a_job_handed_back_to_a_worker_that_has_its_task_comes_back_soon_but_not_at_once(env):
@@ -412,3 +413,47 @@ def test_a_loop_that_keeps_ticking_is_never_reported_blocked(caplog):
         heart.observe(1.0)
     assert heart.loop_blocked == 0
     assert "has been blocked" not in caplog.text
+
+
+async def test_finished_jobs_kept_zero_keeps_every_finished_record(env):
+    """0 means no cap. (A planted bug that treated it as 1 wiped the history and no test noticed.)"""
+    r = env
+    with patch.object(worker.conf.settings, "FINISHED_JOBS_KEPT", 0):
+        for i in range(5):
+            raw = await queue_and_pop(r, queueing.new_payload("ok", [i], task_id=f"kept{i}"))
+            await handle(r, raw, {"ok": {"handler": lambda n=0: n, "type": "io", "max_retries": 0}})
+    assert [await r.hget(f"task:kept{i}", "status") for i in range(5)] == ["Success"] * 5
+    assert await r.zcard(queueing.FINISHED_KEY) == 5
+
+
+@needs_redis
+def test_the_sdk_works_from_one_short_lived_event_loop_after_another_on_real_redis(redis_url):
+    """asyncio.run() per call, as scripts do: each call goes through the bridge loop's client.
+    fakeredis doesn't mind which loop a client belongs to; real Redis connections do."""
+    import os
+    import subprocess
+    import sys
+    env = {**os.environ, "REDIS_URL": redis_url.replace("/0", "/6"), "PYTASKQ_AUTH": "off",
+           "PYTHONPATH": os.pathsep.join(filter(None, [os.getcwd(), os.environ.get("PYTHONPATH")]))}
+    script = ("import asyncio, threading\n"
+              "from pytaskq import PyTaskQ\n"
+              "app = PyTaskQ()\n"
+              "@app.task(type='io')\n"
+              "def job(n=0):\n    return n\n"
+              "def calls():\n"
+              "    for i in range(5):\n        asyncio.run(job.delay(i))\n"
+              "t = threading.Thread(target=calls); t.start(); t.join()\n"
+              "calls()\n"
+              "print('ok')\n")
+    out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    assert out.stdout.strip().endswith("ok"), out.stderr[-2000:]
+
+
+def test_the_dashboards_run_form_knows_star_args_from_star_star_kwargs():
+    from pytaskq.app import _describe_params
+
+    def task(a, *items, **options):
+        return a
+
+    kinds = {p["name"]: p.get("kind") for p in _describe_params(task)}
+    assert kinds["items"] == "var_positional" and kinds["options"] == "var_keyword"

@@ -614,8 +614,8 @@ async def test_7b_rate_limit_reserves_one_start_time_per_job(env):
 
 
 async def _last_start(r, name):
-    """When the task's latest start was (the key holds "<time> <task id>")."""
-    return float((await r.get(worker.admission.limit_key("started", name))).split()[0])
+    """When the task's latest start was."""
+    return float(await r.get(worker.admission.limit_key("started", name)))
 
 
 async def test_7b_a_retry_takes_a_new_turn(env):

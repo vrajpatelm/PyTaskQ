@@ -426,7 +426,7 @@ return 0
 # gives its turn back.
 # The time is Redis's own (TIME), read inside the script: a time computed by the worker before sending
 # could be stale or skewed, letting two workers start closer than the gap.
-# KEYS: the task's turns, its last start
+# KEYS: the task's turns, its last start (the time) [, who started last ("<time> <task id>")]
 # ARGV: now ("" = Redis's clock; a fixed time for tests), seconds between starts, task id, this job's turn ("")
 #       [, "confirm": the job got its "go" earlier and is really starting now (it waited for a thread)]
 # Returns "go" (start now; recorded as the latest start) or the time of its (new) turn. With "confirm", a job
@@ -438,10 +438,8 @@ if not now then
     now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 2 * gap - 1)
--- The latest start: "<time> <task id>" (older versions wrote only the time).
-local latest_start = redis.call('GET', KEYS[2]) or '0'
-local last_start = tonumber(string.match(latest_start, '^(%S+)')) or 0
-local last_id = string.match(latest_start, '^%S+ (.+)$')
+local started_raw = redis.call('GET', KEYS[2]) or '0'
+local last_start = tonumber(started_raw) or 0
 local mine = tonumber(ARGV[4] ~= '' and ARGV[4] or redis.call('ZSCORE', KEYS[1], ARGV[3]) or '')
 local ttl = math.ceil(3 * gap * 1000) + 60000
 local early = math.min(0.05, gap / 2)       -- a reserved turn this close counts as due (the gap still holds)
@@ -450,13 +448,18 @@ if mine and mine > now + early then
     mine = nil                                              -- its turn is gone: a new one below
 end
 local function start()
-    redis.call('SET', KEYS[2], string.format('%.6f', now) .. ' ' .. ARGV[3], 'PX', ttl)
+    local t = string.format('%.6f', now)
+    redis.call('SET', KEYS[2], t, 'PX', ttl)
+    if KEYS[3] then redis.call('SET', KEYS[3], t .. ' ' .. ARGV[3], 'PX', ttl) end
     redis.call('ZADD', KEYS[1], now, ARGV[3])
     redis.call('PEXPIRE', KEYS[1], ttl)
     return 'go'
 end
--- Confirming a "go" that was the latest start (by id: another job's turn can share its time): start now.
-if ARGV[5] == 'confirm' and last_id == ARGV[3] then return start() end
+-- Confirming a "go" that is still the latest start, matched by job (another job's turn can share its time;
+-- the time must match too, in case a worker of an older version started a job since): start now.
+if ARGV[5] == 'confirm' and KEYS[3] and redis.call('GET', KEYS[3]) == started_raw .. ' ' .. ARGV[3] then
+    return start()
+end
 if mine and now >= last_start + gap * 0.999 then return start() end
 if mine and mine >= now - math.max(gap, 1.0) then
     local at = last_start + gap

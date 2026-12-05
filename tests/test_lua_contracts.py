@@ -563,7 +563,7 @@ async def test_taking_a_job_moves_it_to_the_processing_list_in_priority_order(r)
 async def test_a_job_whose_turn_shares_the_latest_starts_time_cant_start_on_confirm(r):
     """B really starts at 100.05; C's reserved turn is also 100.05. C confirming must wait a whole gap."""
     def ask(now, job, slot="", mode=""):
-        return r.eval(worker.RATE_SCRIPT, 2, "turns", "started", repr(now), "0.05", job, slot, mode)
+        return r.eval(worker.RATE_SCRIPT, 3, "turns", "started", "started_by", repr(now), "0.05", job, slot, mode)
     assert await ask(100.0, "A") == "go"
     assert await ask(100.01, "B") == "100.050000"
     await r.zadd("turns", {"C": 100.05})                    # a due turn kept at the same time
@@ -571,3 +571,14 @@ async def test_a_job_whose_turn_shares_the_latest_starts_time_cant_start_on_conf
     answer = await ask(100.06, "C", "", "confirm")
     assert answer != "go" and float(answer) >= 100.1 - 1e-6, "two starts 10 ms apart under a 50 ms gap"
     assert await ask(100.07, "B", "", "confirm") == "go", "the job that really started last may confirm"
+
+
+async def test_a_worker_of_an_older_version_starting_a_job_never_lets_a_newer_one_skip_the_gap(r):
+    """Rolling upgrade: an older worker writes only the start time; a stale "who started last" must not count."""
+    def ask(now, job, slot="", mode=""):
+        return r.eval(worker.RATE_SCRIPT, 3, "turns", "started", "started_by", repr(now), "0.05", job, slot, mode)
+    assert await ask(100.0, "A") == "go"                        # a newer worker: A started (both keys written)
+    await r.set("started", "100.040000")                          # an older worker started another job at 100.04
+    answer = await ask(100.05, "A", "", "confirm")
+    assert answer != "go" and float(answer) >= 100.09 - 1e-6, "A must wait a gap after the older worker's start"
+    assert float(await r.get("started")) == 100.04, "the older worker can still read the start time"

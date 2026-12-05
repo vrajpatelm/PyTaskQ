@@ -149,7 +149,7 @@ async def confirm_turn(r, task_id: str) -> None:
     for _ in range(RATE_HOLD_TRIES + 1):
         now = clock.now()
         answer = await retry.with_retries(
-            lambda _: r.eval(RATE_SCRIPT, 2, limit_key("turns", name), limit_key("started", name), "",
+            lambda _: r.eval(RATE_SCRIPT, 3, limit_key("turns", name), limit_key("started", name), limit_key("started_by", name), "",
                              repr(gap), task_id, "" if slot is None else repr(slot), "confirm"),
             "check a rate limit", task_id)
         if answer == "go":
@@ -221,7 +221,7 @@ async def admit(r, tasks, task_json, entry: dict) -> None:
     if gap:
         for attempt in range(RATE_HOLD_TRIES + 1):
             answer = await retry.with_retries(
-                lambda _: r.eval(RATE_SCRIPT, 2, limit_key("turns", name), limit_key("started", name), "",
+                lambda _: r.eval(RATE_SCRIPT, 3, limit_key("turns", name), limit_key("started", name), limit_key("started_by", name), "",
                                  repr(float(gap)), task_id, "" if slot is None else repr(float(slot))),
                 "check a rate limit", task_id)
             slot = now if answer == "go" else float(answer)

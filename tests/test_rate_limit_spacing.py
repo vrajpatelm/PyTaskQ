@@ -22,9 +22,9 @@ async def _starts(r, seed, steps=300, jobs=6):
         j = rnd.randrange(jobs)
         confirm = j in got_go and rnd.random() < 0.5
         args = [repr(now), repr(GAP), f"j{j}", "" if confirm else slots[j], "confirm" if confirm else ""]
-        answer = await r.eval(worker.RATE_SCRIPT, 2, "turns", "started", *args)
+        answer = await r.eval(worker.RATE_SCRIPT, 3, "turns", "started", "started_by", *args)
         if rnd.random() < 0.2:                       # the reply was lost: sent again with the same arguments
-            answer = await r.eval(worker.RATE_SCRIPT, 2, "turns", "started", *args)
+            answer = await r.eval(worker.RATE_SCRIPT, 3, "turns", "started", "started_by", *args)
         if answer != "go":
             slots[j] = answer
             continue

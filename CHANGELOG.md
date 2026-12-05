@@ -4,7 +4,17 @@ All notable changes to PyTaskQ. Versions follow [semantic versioning](https://se
 
 ## Unreleased
 
+Fixes what a break test and two 20-minute chaos soak tests found, and reorganises the worker's code. No settings or data change; see docs/UPGRADING.md if your tests patch the worker's internals.
+
+### Fixed
+- **A Redis stall made live workers look dead.** When Redis itself didn't answer for longer than `WORKER_HEARTBEAT_TTL` (a long script, a failover, a restart), every heartbeat expired at once, and as soon as Redis answered the leader swept every worker: their running jobs ran again, each counted as a crash. The leader now judges workers dead only after its own heartbeat has worked for a full `WORKER_HEARTBEAT_TTL`, and re-checks a worker's heartbeat right before recovering it.
+- **A sweep could dead-letter healthy jobs.** Recovering a stopped worker's jobs looped until its list was empty, so it kept taking jobs a live worker took again and counted a crash each time (`MAX_RECOVERIES` reached in milliseconds). It now puts back only the jobs listed when it began.
+- **`cancel()` answered `"stopping"`, but the job ended Success** when its code finished before its worker saw the request. It now ends Cancelled (its result discarded), as documented. A job whose code *failed* with no retries left is still a dead letter, keeping its error.
+- **`rate_limit` could start two jobs at the same moment** when one job's reserved turn had the same time as another job's real start. Who started last is now recorded per job (a new key next to the start time, which keeps its format, so workers of different versions can run side by side during an upgrade).
+
 ### Changed
+- The worker is now a package, `pytaskq/worker/`, one module per job (configuration, run state, main loop, running a job, admission, recovery, heartbeat, leader). `pytaskq.worker` still exports what apps and the CLI use. A run's state is one object (`worker.run`), reset as a whole when a worker starts.
+- Tests: 35 that could never fail were removed (they ran copies of old worker code, or a script PyTaskQ doesn't use); new tests cover where the worker's parts meet, a property test checks `rate_limit` spacing, and mutation testing (planting bugs one at a time) guided tests for behaviour nothing checked.
 - Dashboard: lints with Cloudflare's Oxlint preset (`@cloudflare/oxlint-config`, type-aware). Every button now has an explicit type, so none can submit a form by accident; the task-name filter sorts alphabetically (apple before Banana). Contributors need Node.js 22.18 or later for `npm run lint`.
 
 ## 0.7.1 — 2026-11-29

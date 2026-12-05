@@ -878,7 +878,9 @@ async def test_rate_limited_jobs_that_wait_for_a_thread_still_start_a_gap_apart(
         assert await _until(lambda: _all_done(r, [f"p{i}" for i in range(8)]), timeout=30)
         starts = sorted(float(ln.split()[2]) for ln in w.runlog.read_text().splitlines() if ln.startswith("paced "))
         gaps = [b - a for a, b in zip(starts, starts[1:])]
-        assert len(starts) == 8 and min(gaps) >= 0.09, gaps
+        # The limit promises the gap minus a due turn's allowance (here 50 ms); these are times the task code
+        # began, which add thread scheduling on a loaded machine. Before the fix they started back to back.
+        assert len(starts) == 8 and min(gaps) >= 0.06, gaps
     finally:
         w.proc.terminate()
         w.proc.wait(30)
@@ -894,7 +896,7 @@ async def test_a_first_turn_never_starts_closer_than_the_gap(env):
     for gap in (0.05, 0.2):
         await r.delete("t", "s")
         await r.set("s", repr(t - 0.01))                      # someone started 10 ms ago
-        answer = await r.eval(worker.RATE_SCRIPT, 2, "t", "s", repr(t), repr(gap), "job-a", "")
+        answer = await r.eval(worker.RATE_SCRIPT, 3, "t", "s", "sb", repr(t), repr(gap), "job-a", "")
         assert answer != "go" and float(answer) >= t - 0.01 + gap - 1e-6, (gap, answer)
 
 
@@ -920,11 +922,11 @@ async def test_a_job_handed_to_another_worker_meanwhile_is_not_started_here(env)
 async def test_a_rate_limited_job_that_waited_for_its_thread_moves_its_start_to_when_it_really_began(env):
     r = env
     t = time.time()
-    assert await r.eval(worker.RATE_SCRIPT, 2, "t", "s", repr(t), "0.1", "a", "") == "go"
+    assert await r.eval(worker.RATE_SCRIPT, 3, "t", "s", "sb", repr(t), "0.1", "a", "") == "go"
     # a waits 30 ms for a thread; b asks meanwhile and gets t + 0.1
-    b = await r.eval(worker.RATE_SCRIPT, 2, "t", "s", repr(t + 0.01), "0.1", "b", "")
+    b = await r.eval(worker.RATE_SCRIPT, 3, "t", "s", "sb", repr(t + 0.01), "0.1", "b", "")
     assert abs(float(b) - (t + 0.1)) < 1e-4
-    assert await r.eval(worker.RATE_SCRIPT, 2, "t", "s", repr(t + 0.03), "0.1", "a", "", "confirm") == "go"
+    assert await r.eval(worker.RATE_SCRIPT, 3, "t", "s", "sb", repr(t + 0.03), "0.1", "a", "", "confirm") == "go"
     # b's turn now counts from a's real start
-    again = await r.eval(worker.RATE_SCRIPT, 2, "t", "s", repr(t + 0.1), "0.1", "b", b)
+    again = await r.eval(worker.RATE_SCRIPT, 3, "t", "s", "sb", repr(t + 0.1), "0.1", "b", b)
     assert again != "go" and float(again) >= t + 0.13 - 1e-4
