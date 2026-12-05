@@ -5,14 +5,14 @@ conftest.py — Shared fixtures for the entire PyTaskQ test suite
 WHY:
     - Provides a single fake-redis instance that every test file can use
       without touching a real Redis server.
-    - fakeredis[lua] supports Lua scripting (eval/evalsha), which we need
-      for FENCE_SCRIPT, REQUEUE_SCRIPT, and CRON_ENQUEUE_SCRIPT.
+    - fakeredis[lua] supports Lua scripting (eval/evalsha), which every
+      worker and queueing script needs.
     - Each test gets a clean, flushed Redis state via autouse fixtures.
 
 USAGE:
     Any test that declares `r` as a parameter gets the patched fake client.
-    Any test that imports from pytaskq.worker automatically uses the patched
-    redis_client because we patch it at the module level.
+    Every test starts with a fresh worker run (worker.run.reset()), as a
+    worker does when it starts.
 """
 
 import pytest

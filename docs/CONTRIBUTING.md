@@ -70,7 +70,10 @@ Any bug fix or new feature must include corresponding tests inside the `tests/` 
     python -m pytest    # must be green before any PR (CI runs it on every push)
     ```
 *   Write isolated tests using `fakeredis` where possible.
-*   If introducing connection error resilience or crash recovery, write mock failure-injection tests in the pattern of the existing `test_crash_recovery.py` and `test_graceful_shutdown.py`.
+*   **A test must run PyTaskQ's own code.** Don't copy a piece of the worker into the test and run the copy against fakeredis: such a test passes even when the real code is broken. Call the real function (`worker.handle_task`, `worker.recovery.recover_worker`, a Lua script from `pytaskq.worker_scripts`) or run a real worker (`worker.consumer_task()`, or the `fleet` fixture with real processes).
+*   For connection errors, crashes and races, inject the fault into the real code path: patch `r.eval` to fail on the Nth call, kill a worker process, or move a job's fence. `tests/test_worker_edges.py` and `tests/test_v070.py` show the pattern.
+*   Name a test after the behaviour it protects (`test_an_idle_worker_never_leaks_a_job_slot`), and check it can fail: break the code it guards once, and see it go red.
+*   To patch a worker setting, patch the module that reads it: configuration is on `worker.conf` (`patch.object(worker.conf, "TASKS", …)`), a run's state on `worker.run`, and module constants on their module (`worker.leader.PROMOTE_BUDGET`).
 *   New URL-fetching behavior needs a case in `tests/test_ssrf_guard.py`.
 *   Coverage must stay at or above the floor CI enforces (84%, branch coverage, on Linux with a real Redis):
     ```powershell

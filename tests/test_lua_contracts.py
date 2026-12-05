@@ -541,3 +541,18 @@ def test_every_code_an_outcome_script_returns_is_named(script, codes):
     returned = {int(n) for n in re.findall(r"return (-?\d+)\b", getattr(worker_scripts, script))}
     named = {int(c) for c in getattr(worker_scripts, codes)}
     assert returned and returned <= named, f"{script} returns {sorted(returned - named)} with no name in {codes}"
+
+
+# ── PRIORITY_POP_MANY_SCRIPT: taking jobs ─────────────────────────────────────
+
+async def test_taking_a_job_moves_it_to_the_processing_list_in_priority_order(r):
+    """The job leaves its queue and lands on the worker's list in one step: high, then default, then low."""
+    from tests.popping import pop_one
+    proc, keys = "processing_queue:atomic-w1", ("queue:high", "queue:default", "queue:low")
+    await r.lpush("queue:low", '{"task_id": "low"}')
+    await r.lpush("queue:default", '{"task_id": "default"}')
+    assert await pop_one(r, proc, *keys) == '{"task_id": "default"}'
+    assert await r.llen(proc) == 1 and await r.llen("queue:default") == 0 and await r.llen("queue:low") == 1
+    assert await pop_one(r, proc, *keys) == '{"task_id": "low"}'
+    assert await r.llen(proc) == 2 and await r.llen("queue:low") == 0
+    assert await pop_one(r, proc, *keys) is None, "nothing left: nothing moves"

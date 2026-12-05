@@ -22,7 +22,16 @@ PyTaskQ runs Python functions in the background. Your app queues a job, a worker
 |---|---|
 | `pytaskq/app.py` | The SDK: `PyTaskQ()`, `@queue.task`, `.delay()`, `.schedule()`, `.apply_async()`, `.delay_sync()`, `queue.wait()` |
 | `pytaskq/core/queueing.py` | Everything that writes a job to Redis: named queues, enqueue (with idempotency keys), cancel, job history, the task registry, counting jobs |
-| `pytaskq/worker.py` | The worker: choosing its queues, taking jobs, retries, dead letters, crash recovery, the heartbeat thread, cron (with time zones), shutdown |
+| `pytaskq/worker/` | The worker, one module per job: |
+| &nbsp;&nbsp;`conf.py` | Its configuration: tasks, queues, name, limits (set once per process; every module reads it at call time) |
+| &nbsp;&nbsp;`state.py` | The run's state, in one object (`run`); `run.reset()` starts a new run with every field at its default |
+| &nbsp;&nbsp;`lifecycle.py` | Start (startup checks), the main loop that takes jobs, shutdown |
+| &nbsp;&nbsp;`runner.py` | Running one job and recording its outcome: success, failure (retry or dead letter), cancel; timeouts, progress |
+| &nbsp;&nbsp;`admission.py` | Whether a job may start now: `rate_limit`, `max_concurrency`, an unknown task, a stuck pool. A "not now" is a `Defer` |
+| &nbsp;&nbsp;`recovery.py` | Putting jobs back on their queues: a dead worker's, this worker's own at a stop, lost pop replies |
+| &nbsp;&nbsp;`heartbeat.py` | The heartbeat thread and its watchdogs (blocked or frozen event loop, hung Redis connections) |
+| &nbsp;&nbsp;`leader.py` | Leader election, cron (with time zones), moving due delayed jobs and retries, the dead-worker sweep |
+| &nbsp;&nbsp;`retry.py` | Retrying a job's outcome write until Redis answers |
 | `pytaskq/worker_scripts.py` | The worker's Lua scripts (each one atomic step in Redis), with their KEYS/ARGV contracts |
 | `pytaskq/pools.py` | Where task code runs: one process per CPU job (stopped at its timeout, replaced if it dies) and IO threads |
 | `pytaskq/core/clock.py` | Redis's clock, used for every time another machine compares against |
@@ -40,6 +49,21 @@ PyTaskQ runs Python functions in the background. Your app queues a job, a worker
 | `pytaskq/tracing.py` | Optional OpenTelemetry tracing |
 | `pytaskq/net.py` | Webhook URL safety checks |
 | `frontend/` | The dashboard (React + Vite), built into `pytaskq/static/` (not committed: CI, releases and the Dockerfile build it) |
+
+## Inside the worker: two rules that keep it simple
+
+**A run's state is one object.** Everything a running worker keeps in memory (the jobs it holds, its
+`max_concurrency` leases, its paused queues, its timers) is a field of `pytaskq.worker.state.run`. A new
+run calls `run.reset()`, which rebuilds every field from its default. Adding state means adding a field;
+there's no separate reset list to forget.
+
+**Every "not now" is a `Defer`.** Before a job starts, and right as it starts, the worker checks whether
+it may run here and now: does this worker have the task, is its previous attempt still running, is it
+its `rate_limit` turn, is there a `max_concurrency` place, is there a free thread, did another worker
+take it over meanwhile. Each check that says no raises a `Defer` (in `admission.py`) that says where the
+job goes instead: back to the delayed set until a time, into the task's waiting line, back on its queue,
+or (a stale copy) dropped. `runner._run` applies it in one place. A `Defer` never uses one of the job's
+retries, and it always gives back the job's `max_concurrency` place.
 
 ## What's in Redis
 
