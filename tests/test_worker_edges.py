@@ -19,6 +19,7 @@ from pytaskq.core.throttle import Throttle
 from tests import brk_tasks
 from tests.test_break_fixes import _noop, cpu_pool, handle, queue_and_pop, twin  # noqa: F401  (fixtures)
 from tests.test_v050 import env  # noqa: F401  (fixture)
+from tests.test_v060 import needs_redis, redis_url  # noqa: F401  (fixtures)
 
 LIMITED = {"call": {"handler": brk_tasks.quick, "type": "io", "max_retries": 0, "max_concurrency": 1,
                     "rate_limit": "1/s", "rate_interval": 1.0}}
@@ -244,3 +245,170 @@ async def test_a_job_cancelled_while_running_ends_cancelled_even_if_its_code_fin
     assert "result" not in meta and "discarded" in meta["note"]
     assert not await r.exists("cancel:c-race"), "the request is used up"
     assert await r.llen(worker.conf.processing_key()) == 0
+
+
+# ── Paths only one test (or none) checked, found by planting bugs (mutation testing) ──
+
+async def test_a_job_that_waited_in_line_runs_at_its_fallback_time_once_a_place_is_free(env):
+    """Nobody woke it (the job holding the place died): it comes back by its fallback time, runs, leaves the line."""
+    r = env
+    tasks = {"one": {"handler": brk_tasks.quick, "type": "io", "max_concurrency": 1, "max_retries": 0}}
+    running, waiting = worker.admission.limit_key("running", "one"), worker.admission.limit_key("waiting", "one")
+    await r.zadd(running, {"elsewhere@x": clock.now() + 60})          # another worker's job holds the place
+    raw = await queue_and_pop(r, queueing.new_payload("one", [0.01, 1], task_id="b"))
+    await handle(r, raw, tasks)
+    assert await r.zcard(waiting) == 1, "it waits in line"
+    await r.zrem(running, "elsewhere@x")                              # that job's place ran out (its worker died)
+    await worker.leader._promote_due_tasks(clock.now() + 3600)        # its fallback time comes
+    raw = await queue_and_pop_raw(r)
+    await handle(r, raw, tasks)
+    assert await r.hget("task:b", "status") == "Success"
+    assert await r.zcard(waiting) == 0, "a job with a place is no longer in line"
+
+
+async def queue_and_pop_raw(r):
+    from tests.popping import pop_one
+    return await pop_one(r, "processing_queue:test-worker", *worker.pop_keys(["default"]))
+
+
+async def test_a_job_that_lost_its_rate_turn_by_a_moment_waits_in_place_and_starts(env):
+    r = env
+    turns, started = worker.admission.limit_key("turns", "call"), worker.admission.limit_key("started", "call")
+    worker.run.rate_go["mine"] = (time.monotonic() - 0.5, 0.2, "call", "5/s")     # its "go" came 0.5 s ago
+    assert await r.eval(worker.RATE_SCRIPT, 2, turns, started, "", "0.2", "other", "", "confirm") == "go"
+    began = time.monotonic()
+    await worker.admission.confirm_turn(r, "mine")          # its new turn is 0.2 s away: no trip to the delayed set
+    assert time.monotonic() - began >= 0.15, "it waited for its turn"
+    assert (await r.get(started)).split()[1] == "mine", "and its start is the latest"
+
+
+async def test_a_job_handed_back_to_a_worker_that_has_its_task_comes_back_soon_but_not_at_once(env):
+    r = env
+    tasks = queueing.new_payload("missing", task_id="hb")
+    from pytaskq.schemas.requests import Taskloader
+    with patch.object(queueing, "worker_has_task", lambda *a: _yes()):
+        defer = await worker.admission.not_here(r, Taskloader.model_validate(tasks))
+    wait = defer.due - clock.now()
+    assert isinstance(defer, worker.admission.HandBack) and 0.4 <= wait <= 2.1, "not straight back to this worker"
+    assert defer.changes["bounces"] == 1
+
+
+@needs_redis
+def test_a_worker_process_stops_on_sigterm_even_if_a_task_ignores_being_cancelled(redis_url):
+    """`pytaskq worker` must not hang at exit waiting for async code that swallows CancelledError."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import redis as redis_sync
+    env = {**os.environ, "REDIS_URL": redis_url.replace("/0", "/5"), "PYTASKQ_AUTH": "off",
+           "PYTHONPATH": os.pathsep.join(filter(None, [os.getcwd(), os.environ.get("PYTHONPATH")])),
+           "WORKER_SHUTDOWN_GRACE": "1", "CANCEL_GRACE": "1", "WORKER_IO_WORKERS": "2", "WORKER_CPU_WORKERS": "1",
+           "PYTHONUNBUFFERED": "1"}
+    rs = redis_sync.Redis.from_url(env["REDIS_URL"], decode_responses=True)
+    rs.flushdb()
+    proc = subprocess.Popen([sys.executable, "-m", "pytaskq", "worker", "--app", "tests.v070_tasks:queue",
+                             "--name", "stubborn-w"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True)
+    try:
+        enqueue = ("import sys; sys.path.insert(0,'.'); from tests import v070_tasks as t;"
+                   "print(t.stubborn_forever.delay_sync()['task_id'])")
+        tid = subprocess.run([sys.executable, "-c", enqueue], env=env, capture_output=True, text=True,
+                             check=True).stdout.split()[-1]
+        end = time.time() + 30
+        while time.time() < end and rs.hget(f"task:{tid}", "status") != "Processing":
+            time.sleep(0.1)
+        assert rs.hget(f"task:{tid}", "status") == "Processing"
+        proc.send_signal(signal.SIGTERM)
+        out = proc.communicate(timeout=20)[0]          # grace 1 s + cancel grace 1 s + cleanup
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    assert "ignored being cancelled" in out, out[-2000:]
+    assert rs.hget(f"task:{tid}", "status") == "Queued", "put back on its queue for another worker"
+
+
+async def test_a_running_worker_advertises_its_tasks_as_a_worker(twin):
+    """Hand-back relies on it: a job for a task some worker has comes back in seconds, not minutes."""
+    r = twin
+    from pytaskq import PyTaskQ
+    app = PyTaskQ()
+
+    @app.task(type="io")
+    def only_here(n=0):
+        return n
+
+    await queueing.publish_registry(r, {"only_here": {}})            # the dashboard describing it doesn't count
+    assert not await queueing.worker_has_task(r, "only_here")
+    with patch.object(worker.conf, "TASKS", dict(app.TASKS)), patch.object(r, "aclose", _noop), \
+            patch.object(worker.conf, "SHUTDOWN_GRACE", 2):
+        runner = asyncio.create_task(worker.consumer_task())
+        for _ in range(100):
+            if await queueing.worker_has_task(r, "only_here"):
+                break
+            await asyncio.sleep(0.05)
+        worker.state.shutdown_event.set()
+        await asyncio.wait_for(runner, 20)
+    assert await queueing.worker_has_task(r, "only_here")
+
+
+async def test_a_worker_never_takes_or_runs_more_jobs_at_once_than_its_slots(twin):
+    r = twin
+    from pytaskq import PyTaskQ
+    app = PyTaskQ()
+    lock, now_running, most = threading.Lock(), [0], [0]
+
+    @app.task(type="io")
+    def busy(n=0):
+        with lock:
+            now_running[0] += 1
+            most[0] = max(most[0], now_running[0])
+        time.sleep(0.15)
+        with lock:
+            now_running[0] -= 1
+        return n
+
+    with patch.object(worker.conf, "TASKS", dict(app.TASKS)), patch.object(r, "aclose", _noop), \
+            patch.object(worker.conf, "SHUTDOWN_GRACE", 2), patch.object(worker.conf, "IO_WORKERS", 2), \
+            patch.object(worker.conf, "CPU_WORKERS", 0), patch.object(worker.lifecycle, "IDLE_WAIT", 0.02):
+        runner = asyncio.create_task(worker.consumer_task())
+        ids = [(await busy.delay(i))["task_id"] for i in range(10)]
+        held = 0
+        for _ in range(600):
+            held = max(held, len(worker.run.active_tasks))      # jobs this worker has taken
+            if [await r.hget(f"task:{i}", "status") for i in ids] == ["Success"] * 10:
+                break
+            await asyncio.sleep(0.01)
+        worker.state.shutdown_event.set()
+        await asyncio.wait_for(runner, 20)
+    assert [await r.hget(f"task:{i}", "status") for i in ids] == ["Success"] * 10
+    assert most[0] == 2, f"{most[0]} jobs ran at once with 2 slots"
+    assert held <= 2, f"it took {held} jobs with 2 slots: the rest should wait on the queue for any worker"
+
+
+async def test_heartbeats_count_as_working_from_the_first_good_beat_after_a_failure(twin):
+    """The sweeper waits a full period after a failure; if this kept moving it would never sweep anyone."""
+    heart = worker.heartbeat.Heartbeat()
+    heart.beat()
+    first = worker.run.beats_ok_since
+    assert first is not None
+    await asyncio.sleep(0.05)
+    heart.beat()
+    assert worker.run.beats_ok_since == first, "later good beats don't restart the count"
+    with patch.object(heart, "_beat", side_effect=ConnectionError("Redis is down")):
+        with pytest.raises(ConnectionError):
+            heart.beat()
+    assert worker.run.beats_ok_since is None
+    heart.beat()
+    assert worker.run.beats_ok_since > first, "counting starts again from the first good beat"
+
+
+def test_a_loop_that_keeps_ticking_is_never_reported_blocked(caplog):
+    """The other half of the blocked-loop warning: no false alarms (it told people to fix code that was fine)."""
+    heart = worker.heartbeat.Heartbeat()
+    for _ in range(5):
+        worker.run.loop_tick = time.monotonic()           # the event loop ticks every second
+        heart.observe(1.0)
+    assert heart.loop_blocked == 0
+    assert "has been blocked" not in caplog.text
