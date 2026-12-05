@@ -165,11 +165,10 @@ async def recover_worker(worker_id: str, note: str, count: bool = False) -> int:
     r = redis_client.r
     key = conf.processing_key(worker_id)
     recovered = 0
-    while True:
-        items = await r.lrange(key, 0, 0)       # newest first, so the oldest ends up first in line
-        if not items:
-            break
-        result = await put_back(r, worker_id, items[0], note, side="front", count=count)
+    # Only the jobs listed now: one that appears meanwhile means the worker is alive and took it, so a
+    # sweep never chases a live worker's new jobs (and never counts crashes that didn't happen).
+    for raw in await r.lrange(key, 0, -1):     # newest first, so the oldest ends up first in line
+        result = await put_back(r, worker_id, raw, note, side="front", count=count)
         if result == PutBack.FENCE_MOVED:
             logger.warning(f"[Sweeper] Job in {key} keeps changing; will try again next round.")
             break

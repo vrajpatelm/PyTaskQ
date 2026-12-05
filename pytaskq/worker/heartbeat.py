@@ -74,6 +74,16 @@ class Heartbeat(threading.Thread):
         return self._client
 
     def beat(self) -> None:
+        """Send one heartbeat. `run.beats_ok_since` says since when they've all worked (None: the last failed)."""
+        try:
+            self._beat()
+        except Exception:
+            run.beats_ok_since = None
+            raise
+        if run.beats_ok_since is None:
+            run.beats_ok_since = time.monotonic()
+
+    def _beat(self) -> None:
         c = self._redis()
         clock.update(c.time())
         now = clock.now()

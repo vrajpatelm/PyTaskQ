@@ -50,6 +50,7 @@ class WorkerRun:
     started_at: float = 0.0
     loop_tick: float = field(default_factory=time.monotonic)    # updated every second by the event loop
     redis_ok_at: float = field(default_factory=time.monotonic)  # the event loop's last answer from Redis
+    beats_ok_since: Optional[float] = None                      # since when this worker's heartbeats keep working
     event_loop: Optional[asyncio.AbstractEventLoop] = None
     say: Throttle = field(default_factory=Throttle)             # repeated warnings: at most one per key every so often
 

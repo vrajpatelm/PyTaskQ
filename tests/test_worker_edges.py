@@ -6,6 +6,7 @@ guarantee that must survive it: no max_concurrency place leaks, no job runs twic
 second run in the same process starts clean.
 """
 import asyncio
+import json
 import threading
 import time
 from unittest.mock import patch
@@ -158,3 +159,65 @@ async def test_an_idle_worker_never_leaks_a_job_slot(twin):
         worker.state.shutdown_event.set()
         await asyncio.wait_for(runner, 20)
     assert done == ["Success"] * 6
+
+
+# ── After Redis itself stalls, live workers aren't swept as dead ─────────────
+
+async def _listed_running(r, worker_id, task_id):
+    """A job `worker_id` is running: on its processing list, status Processing, its heartbeat expired."""
+    raw = json.dumps(queueing.new_payload("call", task_id=task_id))
+    await r.lpush(worker.conf.processing_key(worker_id), raw)
+    await r.hset(f"task:{task_id}", mapping={"status": "Processing", "worker_id": worker_id})
+    await r.zadd("active_workers", {worker_id: clock.now() - 1})
+    await r.sadd(worker.conf.WORKERS_KEY, worker_id)
+    return raw
+
+
+async def test_after_redis_stalls_the_sweeper_waits_a_heartbeat_period_before_judging_workers_dead(env):
+    """Redis was busy longer than WORKER_HEARTBEAT_TTL: every heartbeat expired at once, the workers are fine."""
+    r = env
+    await _listed_running(r, "alive-w", "j1")
+    real_sleep = asyncio.sleep
+
+    async def leader_rounds(n):
+        with patch.object(worker.leader, "is_leader", _yes), patch.object(asyncio, "sleep", lambda s: real_sleep(0)):
+            sweeper = asyncio.create_task(worker.leader.zombie_sweeper())
+            for _ in range(n):
+                await real_sleep(0.01)
+            sweeper.cancel()
+            await asyncio.gather(sweeper, return_exceptions=True)
+
+    worker.run.beats_ok_since = time.monotonic()              # this worker's own heartbeat only just came back
+    await leader_rounds(5)
+    assert await r.llen(worker.conf.processing_key("alive-w")) == 1, "not swept while live workers can't beat yet"
+    assert await r.hget("task:j1", "recoveries") is None
+    worker.run.beats_ok_since = time.monotonic() - worker.conf.HEARTBEAT_TTL - 0.1     # a full period later
+    await leader_rounds(5)
+    assert await r.llen(worker.conf.processing_key("alive-w")) == 0, "a worker still silent after that is gone"
+    assert await r.hget("task:j1", "recoveries") == "1"
+
+
+async def _yes():
+    return True
+
+
+async def test_a_sweep_never_chases_jobs_a_live_worker_takes_meanwhile(env):
+    """The sweep puts back what was listed when it began; a job the worker takes again isn't counted again."""
+    r = env
+    raw = await _listed_running(r, "busy-w", "j2")
+    real_put_back = worker.recovery.put_back
+    queue = queueing.queue_key("default", "default")
+
+    async def put_back_then_worker_takes_it_again(r_, worker_id, raw_, *a, **k):
+        result = await real_put_back(r_, worker_id, raw_, *a, **k)
+        taken = await r.rpoplpush(queue, worker.conf.processing_key(worker_id))   # the live worker takes it again
+        await r.hset("task:j2", "status", "Processing")
+        assert taken
+        return result
+
+    with patch.object(worker.recovery, "put_back", put_back_then_worker_takes_it_again):
+        assert await worker.recovery.recover_worker("busy-w", "swept", count=True) == 1
+    assert await r.hget("task:j2", "recoveries") == "1", "one sweep counts one recovery"
+    assert await r.hget("task:j2", "status") != "DeadLetter"
+    assert await r.llen(worker.conf.processing_key("busy-w")) == 1, "the job it took again is left to it"
+    assert raw

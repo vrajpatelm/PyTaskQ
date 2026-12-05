@@ -302,7 +302,8 @@ async def zombie_sweeper():
             await asyncio.sleep(5)
             continue
         try:
-            await _sweep_dead_workers()
+            if _sweep_is_safe():
+                await _sweep_dead_workers()
             await workflows.sweep(redis_client.r)  # stuck workflow stages
             if rounds % 30 == 0:                   # every ~5 minutes
                 dropped = await queueing.prune_queues(redis_client.r)
@@ -316,6 +317,22 @@ async def zombie_sweeper():
 
 
 _scanned_legacy = False
+
+
+def _sweep_is_safe() -> bool:
+    """
+    Judge other workers dead only once this worker's own heartbeat has worked for a whole
+    WORKER_HEARTBEAT_TTL. When Redis itself stalls (a long script, a failover, a restart), every
+    heartbeat expires at once; live workers need that long after it comes back to beat again, and
+    sweeping them earlier would run their jobs twice and count crashes that never happened.
+    """
+    since = run.beats_ok_since
+    if since is not None and time.monotonic() - since >= conf.HEARTBEAT_TTL:
+        return True
+    if run.say.ready("sweep_waits", 60):
+        logger.info(f"[Sweeper] Redis was unreachable just now: waiting {conf.HEARTBEAT_TTL}s (WORKER_HEARTBEAT_TTL) "
+                    f"for live workers to send a heartbeat before treating any worker as stopped.")
+    return False
 
 
 async def _sweep_dead_workers() -> int:
@@ -346,6 +363,9 @@ async def _sweep_dead_workers() -> int:
     for worker_id in gone:
         if worker_id == conf.WORKER_ID:
             continue          # never take jobs from ourselves (our heartbeat thread may just be late)
+        beat = await r.zscore(rkey("active_workers"), worker_id)
+        if beat is not None and float(beat) > clock.now():
+            continue          # it sent a heartbeat since the list was read: alive
         recovered = await recovery.recover_worker(worker_id, f"Recovered from worker {worker_id}, which stopped "
                                                      f"(or froze) while running it", count=True)
         await r.eval(FORGET_WORKER_SCRIPT, 3, rkey("active_workers"), rkey(f"worker:{worker_id}"), conf.WORKERS_KEY,
