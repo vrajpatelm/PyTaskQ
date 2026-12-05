@@ -21,6 +21,7 @@ import pytaskq.worker as worker
 from pytaskq import PyTaskQ
 from pytaskq.core import auth, queueing, redis_client, redis_health
 from pytaskq.core.config import settings
+from tests.popping import pop_one  # noqa: E402
 
 
 @pytest.fixture
@@ -49,7 +50,7 @@ FULL = {"used_bytes": 4_200_000, "max_bytes": 4_194_304, "percent": 100.1, "poli
 
 async def pop(r, queue="default"):
     keys = worker.pop_keys([queue])
-    return await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), "processing_queue:test-worker", *keys)
+    return await pop_one(r, "processing_queue:test-worker", *keys)
 
 
 async def handle(raw, tasks):
@@ -66,7 +67,7 @@ async def handle(raw, tasks):
 
 def test_c1_scripts_that_drain_jobs_work_when_redis_is_full():
     """Redis refuses memory-growing commands only as a script's FIRST write (checked on a real Redis 7)."""
-    for name in ("PRIORITY_POP_SCRIPT", "PRIORITY_POP_MANY_SCRIPT", "LEADER_SCRIPT", "TIMEOUT_FENCE_SCRIPT",
+    for name in ("PRIORITY_POP_MANY_SCRIPT", "LEADER_SCRIPT", "TIMEOUT_FENCE_SCRIPT",
                  "HEARTBEAT_SCRIPT"):
         assert getattr(worker, name).startswith(redis_health.OOM_PROBE), name
     # These already start with a write that needs no memory (LREM, ZREM, PERSIST).

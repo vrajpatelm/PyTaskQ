@@ -210,16 +210,6 @@ def pop_keys(queues: list[str], turn: int = 0) -> list[str]:
     return [queueing.queue_key(p, q) for p in order for q in rotated]
 
 
-def pop_call(queues: list[str], turn: int = 0) -> list:
-    """Arguments for PRIORITY_POP_SCRIPT that also skip paused queues: numkeys, keys…, names…."""
-    keys = pop_keys(queues, turn)
-    if not keys:
-        return [1, _processing_key()]
-    _, rotated = _rotation(queues, turn)
-    names = rotated * (len(keys) // len(rotated))      # pop_keys lists each priority over `rotated`
-    return [len(keys) + 2, _processing_key(), *keys, queueing.PAUSED_KEY, *names]
-
-
 POP_BATCH = 8                   # at most this many jobs taken in one round trip (when that many slots are free)
 
 
@@ -229,7 +219,7 @@ def pop_many_call(queues: list[str], turn: int, count: int) -> list:
     if not keys:
         return [1, _processing_key(), count]
     _, rotated = _rotation(queues, turn)
-    names = rotated * (len(keys) // len(rotated))
+    names = rotated * (len(keys) // len(rotated))      # pop_keys lists each priority over `rotated`
     return [len(keys) + 2, _processing_key(), *keys, queueing.PAUSED_KEY, count, *names]
 
 
@@ -265,7 +255,7 @@ tracer = init_tracer("pytaskq-worker")
 _pools: dict = {"cpu": None, "io": None}
 
 from pytaskq.worker_scripts import (  # noqa: F401  (re-exported: worker.X_SCRIPT)
-    FENCE_SCRIPT, TIMEOUT_FENCE_SCRIPT, PRIORITY_POP_SCRIPT, LEADER_SCRIPT, COMPLETE_SCRIPT, FAIL_SCRIPT,
+    FENCE_SCRIPT, TIMEOUT_FENCE_SCRIPT, LEADER_SCRIPT, COMPLETE_SCRIPT, FAIL_SCRIPT,
     PUT_BACK_SCRIPT, HAND_BACK_SCRIPT, CANCELLED_RUN_SCRIPT, PROGRESS_SCRIPT, LEASE_SCRIPT,
     WAIT_FOR_LEASE_SCRIPT, RELEASE_SCRIPT, RATE_SCRIPT, PROMOTE_SCRIPT, INVALID_SCRIPT, STARTED_SCRIPT,
     HEARTBEAT_SCRIPT, FORGET_WORKER_SCRIPT, LEADER_RELEASE_SCRIPT, PRIORITY_POP_MANY_SCRIPT,

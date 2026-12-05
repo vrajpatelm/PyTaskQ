@@ -26,6 +26,7 @@ import pytaskq.worker as worker
 from pytaskq import PyTaskQ
 from pytaskq.core import clock, queueing, redis_health
 from pytaskq.core.config import settings
+from tests.popping import pop_one  # noqa: E402
 
 
 @pytest.fixture
@@ -48,7 +49,7 @@ async def client(r):
 
 async def pop(r, queues=("default",)):
     keys = worker.pop_keys(list(queues))
-    return await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker._processing_key(), *keys)
+    return await pop_one(r, worker._processing_key(), *keys)
 
 
 async def run_one(r, tasks, queues=("default",)):
@@ -255,7 +256,7 @@ async def _drain(r, n, schedule):
     with patch.object(worker, "_SCHEDULE", schedule):
         for turn in range(n):
             keys = worker.pop_keys(["default"], turn)
-            raw = await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), "processing_queue:x", *keys)
+            raw = await pop_one(r, "processing_queue:x", *keys)
             taken.append(json.loads(raw)["priority"])
     return taken
 
@@ -1124,13 +1125,13 @@ async def test_7e_pausing_takes_effect_at_once_even_before_workers_notice(env):
     await queueing.pause_queue(r, "mail")
     assert worker._paused == set(), "this worker hasn't refreshed its copy yet"
     for turn in range(3):
-        assert await r.eval(worker.PRIORITY_POP_SCRIPT, *worker.pop_call(["default", "mail"], turn)) is None
+        assert await r.eval(worker.PRIORITY_POP_MANY_SCRIPT, *worker.pop_many_call(["default", "mail"], turn, 1)) == [0]
     await queueing.enqueue(r, queueing.new_payload("ok", [2], task_id="d1"))
-    raw = await r.eval(worker.PRIORITY_POP_SCRIPT, *worker.pop_call(["default", "mail"], 0))
-    assert json.loads(raw)["task_id"] == "d1", "other queues are not affected"
+    got, raw = await r.eval(worker.PRIORITY_POP_MANY_SCRIPT, *worker.pop_many_call(["default", "mail"], 0, 1))
+    assert got == 1 and json.loads(raw)["task_id"] == "d1", "other queues are not affected"
     await queueing.resume_queue(r, "mail")
-    raw = await r.eval(worker.PRIORITY_POP_SCRIPT, *worker.pop_call(["mail", "default"], 0))
-    assert json.loads(raw)["task_id"] == "m1"
+    got, raw = await r.eval(worker.PRIORITY_POP_MANY_SCRIPT, *worker.pop_many_call(["mail", "default"], 0, 1))
+    assert got == 1 and json.loads(raw)["task_id"] == "m1"
 
 
 # ═════════════════════════════════════════════════════════════════════════════

@@ -69,41 +69,10 @@ end
 return -1
 """
 
-# Starts with OOM_PROBE: taking a job must work when Redis is full (finishing jobs frees memory).
-# KEYS: processing list, the queue lists in order [, paused-queues hash]
-# ARGV (optional): the queue name of each list; paused queues are skipped in the same step.
-# Returns the job, or nil. A list key holding another type is skipped (so one bad key can't stop
-# every queue); if nothing was found, the reply is {"PYTASKQ_WRONGTYPE", key, …} instead of nil.
-PRIORITY_POP_SCRIPT = OOM_PROBE + """
-local dest = KEYS[1]
-local last, paused, skip, bad = #KEYS, nil, {}, nil
-if #ARGV > 0 then
-    paused, last = KEYS[#KEYS], #KEYS - 1
-end
-for i = 2, last do
-    local name = ARGV[i - 1]
-    if paused and skip[name] == nil then
-        skip[name] = redis.call('HEXISTS', paused, name) == 1
-    end
-    if not (paused and skip[name]) then
-        local val = redis.pcall('RPOPLPUSH', KEYS[i], dest)
-        if type(val) == 'table' and val.err then
-            if string.find(tostring(val.err), 'WRONGTYPE', 1, true) then
-                bad = bad or {'PYTASKQ_WRONGTYPE'}
-                table.insert(bad, KEYS[i])
-            else
-                return redis.error_reply(tostring(val.err))
-            end
-        elseif val then
-            return val
-        end
-    end
-end
-return bad
-"""
-
 # Take up to N jobs in one round trip (a worker with several free slots far from Redis isn't held to one
-# job per round trip). Same order and skipping as PRIORITY_POP_SCRIPT; starts with OOM_PROBE.
+# job per round trip). Starts with OOM_PROBE: taking a job must work when Redis is full (finishing jobs
+# frees memory). Paused queues are skipped, and so is a list key holding another type (one bad key
+# can't stop every queue).
 # KEYS: processing list, the queue lists in order [, paused-queues hash]
 # ARGV: how many, then (optional) the queue name of each list
 # Returns {n, job 1 … job n, then any list keys that hold another type (skipped)}.

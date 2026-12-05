@@ -23,6 +23,7 @@ import fakeredis.aioredis as fakeredis
 from unittest.mock import patch
 
 import pytaskq.worker as worker
+from tests.popping import pop_one  # noqa: E402
 
 
 FENCE_SCRIPT = worker.FENCE_SCRIPT
@@ -279,7 +280,6 @@ async def test_stats_pending_decremented_on_pickup(r):
 
 @pytest.mark.asyncio
 async def test_priority_pop_script_atomic_move(r):
-    from pytaskq.worker import PRIORITY_POP_SCRIPT
 
     w_proc = "processing_queue:atomic-w1"
     task_def = json.dumps(_task(name="def_task", priority="default"))
@@ -288,16 +288,16 @@ async def test_priority_pop_script_atomic_move(r):
     await r.lpush("queue:default", task_def)
     await r.lpush("queue:low", task_low)
 
-    popped1 = await r.eval(PRIORITY_POP_SCRIPT, 4, w_proc, "queue:high", "queue:default", "queue:low")
+    popped1 = await pop_one(r, w_proc, "queue:high", "queue:default", "queue:low")
     assert popped1 == task_def
     assert await r.llen(w_proc) == 1
     assert await r.llen("queue:default") == 0
     assert await r.llen("queue:low") == 1
 
-    popped2 = await r.eval(PRIORITY_POP_SCRIPT, 4, w_proc, "queue:high", "queue:default", "queue:low")
+    popped2 = await pop_one(r, w_proc, "queue:high", "queue:default", "queue:low")
     assert popped2 == task_low
     assert await r.llen(w_proc) == 2
     assert await r.llen("queue:low") == 0
 
-    popped3 = await r.eval(PRIORITY_POP_SCRIPT, 4, w_proc, "queue:high", "queue:default", "queue:low")
+    popped3 = await pop_one(r, w_proc, "queue:high", "queue:default", "queue:low")
     assert popped3 is None

@@ -19,6 +19,7 @@ import httpx  # noqa: E402
 from pytaskq import PyTaskQ  # noqa: E402
 from pytaskq import worker  # noqa: E402
 from pytaskq.core import auth, queueing, redis_client  # noqa: E402
+from tests.popping import pop_one  # noqa: E402
 
 app = PyTaskQ()
 
@@ -63,7 +64,7 @@ async def main():
     async def run_all():
         while True:
             keys = worker.pop_keys(worker.QUEUES)
-            raw = await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker._processing_key(), *keys)
+            raw = await pop_one(r, worker._processing_key(), *keys)
             if not raw:
                 return
             await sem.acquire()
@@ -76,7 +77,7 @@ async def main():
     # a crashed worker's job is recovered
     await ok.delay(6)
     keys = worker.pop_keys(["default"])
-    await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker.rkey("processing_queue:crashed"), *keys)
+    await pop_one(r, worker.rkey("processing_queue:crashed"), *keys)
     await r.sadd(worker.WORKERS_KEY, "crashed")
     await worker._sweep_dead_workers()
     await run_all()

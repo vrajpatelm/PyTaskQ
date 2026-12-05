@@ -23,6 +23,7 @@ from pytaskq.core.config import Settings, settings
 from tests.test_break_fixes import twin  # noqa: F401  (fixture)
 from tests.test_v050 import env, pop, run_one  # noqa: F401  (fixtures)
 from tests.test_v060 import _until, needs_redis, redis_url  # noqa: F401  (fixtures)
+from tests.popping import pop_one  # noqa: E402
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -32,7 +33,7 @@ from tests.test_v060 import _until, needs_redis, redis_url  # noqa: F401  (fixtu
 async def _running_on(r, worker_id, task_id):
     """Take the job into `worker_id`'s processing list and mark it started, as that worker would."""
     keys = worker.pop_keys(["default"])
-    raw = await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker._processing_key(worker_id), *keys)
+    raw = await pop_one(r, worker._processing_key(worker_id), *keys)
     assert raw and json.loads(raw)["task_id"] == task_id
     await r.hset(queueing.task_key(task_id), mapping={"status": queueing.PROCESSING, "worker_id": worker_id})
     return raw
@@ -73,7 +74,7 @@ async def test_a_job_that_never_started_isnt_counted(env):
     r = env
     await queueing.enqueue(r, queueing.new_payload("job", task_id="p3"))
     keys = worker.pop_keys(["default"])
-    await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker._processing_key("gone"), *keys)
+    await pop_one(r, worker._processing_key("gone"), *keys)
     with patch.object(worker, "MAX_RECOVERIES", 1):
         assert await worker._recover_worker("gone", "recovered", count=True) == 1
     assert await r.hget("task:p3", "status") == "Queued"
@@ -217,10 +218,10 @@ async def test_a_queue_list_of_the_wrong_type_doesnt_stop_the_other_queues(env):
     await r.set("queue:high", "x")                   # the default queue's high list
     await queueing.enqueue(r, queueing.new_payload("ok", task_id="k4", queue="emails"))
     keys = worker.pop_keys(["default", "emails"])
-    raw = await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker._processing_key(), *keys)
-    assert json.loads(raw)["task_id"] == "k4"
-    nothing = await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker._processing_key(), *keys)
-    assert nothing == ["PYTASKQ_WRONGTYPE", "queue:high"], "nothing else to take, and the bad key is named"
+    got, raw, *bad = await r.eval(worker.PRIORITY_POP_MANY_SCRIPT, 1 + len(keys), worker._processing_key(), *keys, 1)
+    assert got == 1 and json.loads(raw)["task_id"] == "k4" and bad == ["queue:high"]
+    nothing = await r.eval(worker.PRIORITY_POP_MANY_SCRIPT, 1 + len(keys), worker._processing_key(), *keys, 1)
+    assert nothing == [0, "queue:high"], "nothing else to take, and the bad key is named"
 
 
 async def test_queueing_into_a_wrong_type_key_is_refused_without_writing_anything(env):

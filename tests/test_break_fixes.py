@@ -28,6 +28,7 @@ from pytaskq.core.config import settings
 from pytaskq.pools import CpuPool, IoPool, ProcessCrashed, TaskTimeoutError
 from pytaskq.schemas.requests import Taskloader
 from tests import brk_tasks
+from tests.popping import pop_one  # noqa: E402
 
 
 @pytest.fixture
@@ -92,7 +93,7 @@ async def cpu_pool():
 async def queue_and_pop(r, payload):
     await queueing.enqueue(r, payload)
     keys = worker.pop_keys([queueing.payload_queue(payload)])
-    return await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), "processing_queue:test-worker", *keys)
+    return await pop_one(r, "processing_queue:test-worker", *keys)
 
 
 async def handle(r, raw, tasks, process_pool=None, thread_pool=None):
@@ -554,7 +555,7 @@ async def test_b7_cron_job_record_exists_before_it_can_be_taken(env):
     with patch.object(worker, "TASKS", q.TASKS), patch.object(r, "eval", side_effect=ev):
         assert await worker.run_due_cron_jobs() == 1
     assert seen["status"] == "Queued"
-    raw = await r.eval(worker.PRIORITY_POP_SCRIPT, 2, "processing_queue:test-worker", "queue:default")
+    raw = await pop_one(r, "processing_queue:test-worker", "queue:default")
     await handle(r, raw, q.TASKS)
     assert await r.hget(f"task:{seen['id']}", "status") == "Success"
     with patch.object(worker, "TASKS", q.TASKS):
@@ -735,7 +736,7 @@ async def test_b13_record_never_expires_while_waiting(env):
         assert await queueing.cancel(r, "w2") == (True, "Cancelled")
         assert 0 < await r.ttl("task:w2") <= 5, "finished: now it expires"
 
-        raw = await r.eval(worker.PRIORITY_POP_SCRIPT, 2, "processing_queue:test-worker", "queue:default")
+        raw = await pop_one(r, "processing_queue:test-worker", "queue:default")
         await handle(r, raw, {"x": {"handler": lambda: "ok", "type": "io"}})
         assert await r.hget("task:w1", "status") == "Success"
         assert 0 < await r.ttl("task:w1") <= 5

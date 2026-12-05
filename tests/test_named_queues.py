@@ -33,6 +33,7 @@ from pytaskq import PyTaskQ
 from pytaskq.app import describe_tasks
 from pytaskq.core import queueing
 from pytaskq.core.config import settings
+from tests.popping import pop_one  # noqa: E402
 
 
 @pytest.fixture
@@ -54,7 +55,7 @@ async def client(r):
 
 async def pop(r, queues, turn=0):
     keys = worker.pop_keys(queues, turn)
-    return await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), "processing_queue:test-worker", *keys)
+    return await pop_one(r, "processing_queue:test-worker", *keys)
 
 
 async def run(r, tasks, raw):
@@ -221,7 +222,7 @@ async def test_crash_recovery_and_cancel_after_a_later_retry(env):
     p = queueing.new_payload("job", queue="images", priority="low", task_id="t1")
     await queueing.enqueue(r, p)
     await queueing.enqueue(r, queueing.new_payload("job", queue="images", priority="low", task_id="t2"))
-    await r.eval(worker.PRIORITY_POP_SCRIPT, 2, "processing_queue:dead", "queue:images:low")
+    await pop_one(r, "processing_queue:dead", "queue:images:low")
     await r.zadd("active_workers", {"dead": time.time() - 100})
     assert await worker._sweep_dead_workers() == 1
     assert await r.llen("queue:images:low") == 2, "recovered onto its own queue and priority"
@@ -513,7 +514,7 @@ async def test_counts_stay_right_through_a_crash(env):
     r = env
     for i in range(3):
         await queueing.enqueue(r, queueing.new_payload("job", [i]))
-    await r.eval(worker.PRIORITY_POP_SCRIPT, 2, "processing_queue:w1", "queue:default")
+    await pop_one(r, "processing_queue:w1", "queue:default")
     await r.zadd("active_workers", {"w1": time.time() + 30})
     o = await queueing.queue_overview(r)
     assert (o["waiting"], o["processing"]) == (2, 1)

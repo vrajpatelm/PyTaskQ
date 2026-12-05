@@ -23,6 +23,7 @@ import pytest
 import pytaskq.worker as worker
 from pytaskq.core import queueing, redis_client
 from pytaskq.core.config import settings
+from tests.popping import pop_one  # noqa: E402
 
 HAVE_REDIS = bool(shutil.which("redis-server"))
 needs_redis = pytest.mark.skipif(not HAVE_REDIS, reason="needs redis-server")
@@ -91,7 +92,7 @@ async def client(r):
 
 async def pop(r, queues=("default",)):
     keys = worker.pop_keys(list(queues))
-    return await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker._processing_key(), *keys)
+    return await pop_one(r, worker._processing_key(), *keys)
 
 
 async def run_one(r, tasks, queues=("default",), cpu_pool=None, io_pool=None):
