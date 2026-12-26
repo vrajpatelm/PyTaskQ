@@ -413,15 +413,20 @@ def result_json(value: Any) -> str:
         return json.dumps(encoded)
 
 
-async def step_finished(r, info: dict, outcome: str, value: Any = None, error: str = "") -> None:
+async def step_finished(r, info: dict, outcome: str, value: Any = None, error: str = "",
+                        encoded: Optional[str] = None) -> None:
     """
     Called by the worker when a workflow step reaches its final state.
-    outcome: "ok" (value is its result), "failed" (dead-lettered) or "cancelled".
+    outcome: "ok" (value is its result, or encoded: that result as result_json() gives it),
+    "failed" (dead-lettered) or "cancelled".
     """
     wf_id, stage, index = info.get("id"), int(info.get("stage", 0)), int(info.get("index", 0))
     if not wf_id:
         return
-    encoded = result_json(value) if outcome == "ok" else "null"
+    if outcome != "ok":
+        encoded = "null"
+    elif encoded is None:
+        encoded = result_json(value)
     limit = settings.MAX_RESULT_BYTES
     if outcome == "ok" and limit and len(encoded) > limit:
         outcome, error = "failed", (f"its result ({len(encoded):,} bytes) is over MAX_RESULT_BYTES, too big to pass "

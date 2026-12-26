@@ -13,6 +13,7 @@ Fixes what a break test and two 20-minute chaos soak tests found, and reorganise
 - **`rate_limit` could start two jobs at the same moment** when one job's reserved turn had the same time as another job's real start. Who started last is now recorded per job (a new key next to the start time, which keeps its format, so workers of different versions can run side by side during an upgrade).
 
 ### Changed
+- Running a job's code is one module, `pytaskq/worker/attempt.py`: whichever place the code runs in, it hands back a finished `Outcome` and the runner only saves it. No change in behaviour. The words used are in the new `GLOSSARY.md`.
 - The worker is now a package, `pytaskq/worker/`, one module per job (configuration, run state, main loop, running a job, admission, recovery, heartbeat, leader). `pytaskq.worker` still exports what apps and the CLI use. A run's state is one object (`worker.run`), reset as a whole when a worker starts.
 - Tests: 35 that could never fail were removed (they ran copies of old worker code, or a script PyTaskQ doesn't use); new tests cover where the worker's parts meet, a property test checks `rate_limit` spacing, and mutation testing (planting bugs one at a time) guided tests for behaviour nothing checked.
 - Dashboard: lints with Cloudflare's Oxlint preset (`@cloudflare/oxlint-config`, type-aware). Every button now has an explicit type, so none can submit a form by accident; the task-name filter sorts alphabetically (apple before Banana). Contributors need Node.js 22.18 or later for `npm run lint`.

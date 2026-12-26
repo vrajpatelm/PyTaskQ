@@ -18,6 +18,7 @@ from pytaskq import context
 from pytaskq.core import clock, pressure, queueing, redis_client
 from pytaskq.core.keys import k as rkey
 from pytaskq.worker import conf, recovery, retry, runner
+from pytaskq.worker.attempt import MustNotRun
 from pytaskq.worker.state import run
 from pytaskq.worker_scripts import (
     HAND_BACK_SCRIPT,
@@ -30,7 +31,7 @@ from pytaskq.worker_scripts import (
 logger = logging.getLogger("worker")
 
 
-class Defer(Exception):
+class Defer(MustNotRun):
     """The job doesn't run now. `apply` moves it where it belongs; `status` is for the trace."""
     status = "Waiting"
 

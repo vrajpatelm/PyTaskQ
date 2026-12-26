@@ -1,6 +1,6 @@
 """
-Running one job: from a popped payload to its recorded outcome (success, failure, cancel), on the right
-pool, with its timeout, cancel requests and progress.
+Running one job: from a popped payload to its recorded outcome (success, failure, cancel). `attempt` runs its
+code; this module decides whether it may, and saves what came of it.
 """
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import asyncio
 import json
 import logging
 import random
-import time
 import uuid
 from typing import Optional
 
@@ -19,10 +18,10 @@ from pytaskq import context, workflows
 from pytaskq.core import clock, queueing, redis_client
 from pytaskq.core.config import settings
 from pytaskq.core.keys import k as rkey
-from pytaskq.pools import CpuPool, IoPool, PoolBroken, TaskTimeoutError
+from pytaskq.pools import PoolBroken
 from pytaskq.schemas.requests import Taskloader
 from pytaskq.tracing import extract_trace_context, init_tracer
-from pytaskq.worker import admission, conf, recovery, retry, state
+from pytaskq.worker import admission, attempt, conf, recovery, retry, state
 from pytaskq.worker.state import run
 from pytaskq.worker_scripts import (
     CANCELLED_RUN_SCRIPT,
@@ -37,10 +36,6 @@ from pytaskq.worker_scripts import (
 )
 
 logger = logging.getLogger("worker")
-
-
-class JobCancelled(Exception):
-    """Someone cancelled the job while this worker was running it."""
 
 
 class UnknownTaskError(Exception):
@@ -127,12 +122,12 @@ async def _record_failure(r, tasks, task_json, task_id, error, max_retries, perm
     fields["outcome_of"] = tasks.attempt
     flat = [str(x) for kv in fields.items() for x in kv]
 
-    async def save(attempt):
+    async def save(resent):
         return Recorded(int(await r.eval(
             FAIL_SCRIPT, 8,
             conf.processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id), target,
             rkey(f"worker:{conf.WORKER_ID}"), rkey("stats:failed"), queueing.FINISHED_KEY, cancel_key(task_id),
-            task_json, str(tasks.fence_token), "1" if attempt else "0", "dead" if dead else "retry",
+            task_json, str(tasks.fence_token), "1" if resent else "0", "dead" if dead else "retry",
             entry, due, ttl, max(0, settings.DLQ_LIMIT), task_id, repr(finished_at), *queueing.keep_args(),
             *flat,
         )))
@@ -156,26 +151,6 @@ async def _record_failure(r, tasks, task_json, task_id, error, max_retries, perm
     return "RetryScheduled"
 
 
-def _storable_result(result) -> tuple[str, str]:
-    """(what to store as the result, why it was dropped or "").
-
-    Results over MAX_RESULT_BYTES aren't stored; the job still succeeds and the reason is recorded.
-    """
-    encoded, notes = queueing.encode_result_noted(result)
-    if notes:
-        what = {"nan": "NaN or Infinity, which JSON can't hold: stored as null",
-                "text": "values JSON can't hold (a set, bytes, an object…): stored as their text"}
-        logger.warning(f"A result contained {'; and '.join(what[n] for n in notes)}. "
-                       f"Return plain JSON types (dict, list, str, int, float, bool, None) to keep it exact.")
-    limit = settings.MAX_RESULT_BYTES
-    if limit and limit > 0:
-        size = len(encoded.encode("utf-8", "replace"))
-        if size > limit:
-            return "", (f"The result was {size:,} bytes, over MAX_RESULT_BYTES ({limit:,}), so it wasn't stored. "
-                        f"Save large output elsewhere (a file, S3) and return its location instead.")
-    return encoded, ""
-
-
 CANCEL_CHECK = 1.0                     # seconds between two checks for cancel requests of running jobs
 
 
@@ -184,46 +159,18 @@ def cancel_key(task_id: str) -> str:
     return rkey(f"cancel:{task_id}")
 
 
-async def _stoppable(execute, ctx: context.Job):
-    """
-    Run a job so a cancel request can stop it: an async task is cancelled, a CPU process is
-    replaced, an IO thread is left to finish (its `cancelled()` returns True) and its result ignored.
-    """
-    job = asyncio.ensure_future(execute)
-    ctx.stop = job.cancel
-    if ctx.cancel.is_set():
-        job.cancel()
-    try:
-        await asyncio.wait({job})
-    except asyncio.CancelledError:      # the worker is stopping: the job goes back on its queue
-        job.cancel()
-        await asyncio.gather(job, return_exceptions=True)
-        raise
-    finally:
-        ctx.stop = None
-    if ctx.cancel.is_set():
-        # Asked to stop: whatever it returned or raised afterwards is ignored (an async task that
-        # swallowed the cancel, or an IO thread that ran to its end), so `cancel()` keeps its word.
-        if not job.cancelled():
-            job.exception()                 # retrieved, so asyncio doesn't log it
-        raise JobCancelled()
-    if job.cancelled():
-        raise RuntimeError("The task was cancelled from inside (asyncio.CancelledError).")
-    return job.result()
-
-
 async def _record_cancelled(r, tasks, task_json, started_at) -> None:
     task_id = tasks.task_id
     finished_at = clock.now()
     duration = repr(round((finished_at - started_at) * 1000, 1)) if started_at else ""
     note = "Stopped while running: someone cancelled it." if started_at else "Cancelled before it started."
 
-    async def save(attempt):
+    async def save(resent):
         return Recorded(int(await r.eval(
             CANCELLED_RUN_SCRIPT, 5,
             conf.processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id), queueing.FINISHED_KEY,
             cancel_key(task_id),
-            task_json, str(tasks.fence_token), "1" if attempt else "0", task_id, repr(finished_at),
+            task_json, str(tasks.fence_token), "1" if resent else "0", task_id, repr(finished_at),
             int(settings.RESULT_TTL), *queueing.keep_args(), note, duration, tasks.attempt,
         )))
     if await retry.with_retries(save, "record a cancelled job", task_id) != Recorded.STALE:
@@ -232,10 +179,10 @@ async def _record_cancelled(r, tasks, task_json, started_at) -> None:
             await _workflow_step(r, tasks, "cancelled", error="cancelled")
 
 
-async def _workflow_step(r, tasks, outcome: str, value=None, error: str = "") -> None:
+async def _workflow_step(r, tasks, outcome: str, encoded: Optional[str] = None, error: str = "") -> None:
     """Tell the job's workflow that this step is done (and start the next stage when it's the last one)."""
     try:
-        await retry.with_retries(lambda _: workflows.step_finished(r, tasks.workflow, outcome, value, error),
+        await retry.with_retries(lambda _: workflows.step_finished(r, tasks.workflow, outcome, error=error, encoded=encoded),
                             "advance a workflow", tasks.task_id)
     except Exception as e:
         # The leader's workflow sweep queues a stage's missing steps later.
@@ -327,84 +274,6 @@ def _all_threads_stuck() -> admission.LeaveForOtherWorkers:
                                 f"cancelled tasks.", side="back", pause=1.0)
 
 
-def _pool_for(task_type: str, process_pool, thread_pool):
-    """The pool a job runs in: CPU processes for type='cpu' (when there are any), threads otherwise."""
-    io = thread_pool if isinstance(thread_pool, IoPool) else _wrap_executor(thread_pool)
-    if task_type == "cpu" and process_pool is not None:
-        return process_pool if isinstance(process_pool, CpuPool) else _wrap_executor(process_pool)
-    return io
-
-
-def _wrap_executor(executor):
-    """Accept a plain concurrent.futures executor (tests, embedding) as a thread pool."""
-    if executor is None:
-        return None
-    pool = state.wrapped.get(id(executor))
-    if pool is None or pool.executor is not executor:
-        pool = IoPool(getattr(executor, "_max_workers", 4) or 4, executor=executor)
-        state.wrapped[id(executor)] = pool
-    return pool
-
-
-async def _stop_async(job: "asyncio.Future", task_id: str, task_name: str, why: str,
-                      ctx: Optional[context.Job] = None) -> bool:
-    """
-    Cancel an async task and wait up to CANCEL_GRACE for it to stop. A task that catches
-    asyncio.CancelledError and carries on is left running in the background (its slot is freed and
-    its result ignored), so it can't hold the worker. Returns True if it stopped.
-    Like an IO thread, code left running keeps its max_concurrency place and holds back its retry.
-    """
-    job.cancel()
-    try:
-        done, _ = await asyncio.wait({job}, timeout=conf.CANCEL_GRACE)
-    except asyncio.CancelledError:
-        done = set()
-    if done:
-        return True
-    run.abandoned_async[task_id] = (task_name, job)
-    job.add_done_callback(lambda _: run.abandoned_async.pop(task_id, None))
-    if ctx is not None:
-        ctx.left_running = job
-    logger.warning(f"Task {task_id} ({task_name}) ignored being cancelled ({why}) for {conf.CANCEL_GRACE:g}s: it catches "
-                   f"asyncio.CancelledError (a bare `except:`, `except BaseException`, or a retry helper) and keeps "
-                   f"going. Its slot is freed and whatever it does from now on is ignored. Re-raise CancelledError "
-                   f"in async tasks.")
-    return False
-
-
-async def _run_async(func, args, kwargs, timeout, task_id, task_name, started, ctx=None):
-    await started()
-    run.running_async[task_id] = task_name
-    began = time.monotonic()
-    token = context._current.set(ctx)       # the task (and anything it starts) sees its own job
-    try:
-        job = asyncio.ensure_future(context.acall_task(ctx, func, args, kwargs))
-    finally:
-        context._current.reset(token)
-    try:
-        try:
-            done, _ = await asyncio.wait({job}, timeout=timeout if timeout and timeout > 0 else None)
-        except asyncio.CancelledError:
-            # Cancelled (by a user, or the worker stopping): make sure the task really stops.
-            await _stop_async(job, task_id, task_name, "a cancel or the worker stopping", ctx)
-            raise
-        if not done:
-            if await _stop_async(job, task_id, task_name, f"its {timeout:g}s timeout", ctx):
-                raise TaskTimeoutError(f"Task exceeded {timeout:g}s limit. Execution was cancelled.")
-            raise TaskTimeoutError(f"Task exceeded {timeout:g}s limit. It ignored the cancel (it catches "
-                                   f"asyncio.CancelledError), so it may still be running; its result is ignored.")
-        took = time.monotonic() - began
-        if timeout and timeout > 0 and took > timeout + 1:
-            # It finished, so it counts; blocking code stopped the timeout from firing.
-            logger.warning(f"Task {task_id} ({task_name}) finished after {took:.0f}s, over its {timeout:g}s "
-                           f"timeout: it blocked the event loop, so the timeout couldn't fire.")
-        if job.cancelled():
-            raise asyncio.CancelledError()
-        return job.result()
-    finally:
-        run.running_async.pop(task_id, None)
-
-
 async def handle_task(task_json, sem, loop, process_pool, thread_pool):
     """Run one popped job and record its outcome. `sem` (the worker's job limit) is released at the end."""
     r = redis_client.r
@@ -454,6 +323,37 @@ async def handle_task(task_json, sem, loop, process_pool, thread_pool):
         sem.release()
 
 
+async def _prepare(r, tasks, task_json, entry) -> list:
+    """Whether the job may run here and now (a Defer when not), and the arguments to call it with."""
+    task_id = tasks.task_id
+    if entry is None:
+        raise await admission.not_here(r, tasks)
+    if tasks.after_timeout and await r.exists(recovery.still_running_key(task_id)):
+        raise admission.WaitInDelayedSet(
+            clock.now() + 2.0,
+            "Waiting for its previous attempt to finish: that attempt timed out, but Python can't stop a "
+            "running thread, so its code is still running. This retry starts once it returns.")
+    await admission.admit(r, tasks, task_json, entry)
+    if tasks.workflow and tasks.workflow.get("input"):
+        # A workflow step gets the previous stage's result first, read from the workflow now.
+        previous = await workflows.stage_input(r, tasks.workflow["id"], int(tasks.workflow.get("stage", 0)))
+        return [previous, *tasks.args]
+    return tasks.args
+
+
+async def _attempt(entry, args, tasks, timeout, started, process_pool, thread_pool) -> attempt.Outcome:
+    """Run the job's code once; when this worker can't, leave the job for another one."""
+    ctx = run.jobs.get(tasks.task_id) or context.Job(tasks.task_id, run.progress.put, task_name=tasks.task_name)
+    try:
+        return await attempt.run(entry, args, tasks.kwargs, timeout, started, ctx, cpu=process_pool, io=thread_pool,
+                                 workflow_step=bool(tasks.workflow))
+    except attempt.AllThreadsStuck:
+        raise _all_threads_stuck() from None
+    except PoolBroken as e:     # not the job's fault: leave it for a healthy worker (this one is stopping)
+        logger.error(f"Task {tasks.task_id} couldn't run: {str(e).rstrip('.')}. Putting it back on its queue.")
+        raise admission.LeaveForOtherWorkers(f"Put back: worker {conf.WORKER_ID} couldn't run CPU tasks.") from e
+
+
 async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
     task_id = tasks.task_id
     entry = conf.TASKS.get(tasks.task_name)
@@ -494,61 +394,36 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
                 raise admission.DropStaleCopy()
             if outcome == Started.CANCELLED:
                 started_at = None
-                raise JobCancelled()
+                raise attempt.JobCancelled()
             logger.info(f"Executing task {task_id} ({tasks.task_name})")
 
         try:
-            if entry is None:
-                raise await admission.not_here(r, tasks)
-            if tasks.after_timeout and await r.exists(recovery.still_running_key(task_id)):
-                raise admission.WaitInDelayedSet(
-                    clock.now() + 2.0,
-                    "Waiting for its previous attempt to finish: that attempt timed out, but Python can't stop a "
-                    "running thread, so its code is still running. This retry starts once it returns.")
-            await admission.admit(r, tasks, task_json, entry)
-            func = entry["handler"]
-            task_type = entry.get("type", "cpu")
-            args, kwargs = tasks.args, tasks.kwargs
-            if tasks.workflow and tasks.workflow.get("input"):
-                # A workflow step gets the previous stage's result first, read from the workflow now.
-                previous = await workflows.stage_input(r, tasks.workflow["id"], int(tasks.workflow.get("stage", 0)))
-                args = [previous, *args]
-            ctx = run.jobs.get(task_id) or context.Job(task_id, run.progress.put, task_name=tasks.task_name)
-
-            if context.is_async_callable(func) or task_type == "async":
-                execute = _run_async(func, args, kwargs, timeout, task_id, tasks.task_name, started, ctx)
-            else:
-                pool = _pool_for(task_type, process_pool, thread_pool)
-                if not pool.can_take:
-                    raise _all_threads_stuck()
-                execute = pool.execute(func, args, kwargs, timeout, started, job=ctx)
             try:
-                result = await _stoppable(execute, ctx)
-            except PoolBroken as e:     # not the job's fault: leave it for a healthy worker (this one is stopping)
-                logger.error(f"Task {task_id} couldn't run: {str(e).rstrip('.')}. Putting it back on its queue.")
-                raise admission.LeaveForOtherWorkers(f"Put back: worker {conf.WORKER_ID} couldn't run CPU tasks.") from e
-
+                args = await _prepare(r, tasks, task_json, entry)
+            except admission.Defer:
+                raise
+            except Exception as e:
+                outcome = attempt.failed(e)
+            else:
+                outcome = await _attempt(entry, args, tasks, timeout, started, process_pool, thread_pool)
         except admission.Defer as d:
             await d.apply(r, tasks, task_json)
             span.set_attribute("task.status", d.status)
             return
 
-        except JobCancelled:
+        if outcome.ended is attempt.Ended.CANCELLED:
             await _record_cancelled(r, tasks, task_json, started_at)
-            span.set_attribute("task.status", "Cancelled")
-            return
-
-        except Exception as e:
-            if isinstance(e, TaskTimeoutError):
-                await _timed_out(r, tasks, timeout)
-            error = queueing.error_text(e)
-            span.set_status(trace.StatusCode.ERROR, error[:1000])
-            span.record_exception(e)
-            _trace_status(span, await _record_failure(r, tasks, task_json, task_id, error, max_retries,
-                                                      context.is_permanent(e)))
-            return
-
-        _trace_status(span, await _record_success(r, tasks, task_json, result, started_at))
+            status = "Cancelled"
+        elif outcome.ended is attempt.Ended.SUCCEEDED:
+            status = await _record_success(r, tasks, task_json, outcome, started_at)
+        else:
+            if outcome.ended is attempt.Ended.TIMED_OUT:
+                await _timed_out(r, tasks, timeout, outcome.left_running)
+            span.set_status(trace.StatusCode.ERROR, outcome.error[:1000])
+            if outcome.exception is not None:
+                span.record_exception(outcome.exception)
+            status = await _record_failure(r, tasks, task_json, task_id, outcome.error, max_retries, outcome.permanent)
+        _trace_status(span, status)
 
 
 def _trace_status(span, status: str) -> None:
@@ -557,7 +432,7 @@ def _trace_status(span, status: str) -> None:
         span.set_attribute("task.discard_reason", "no_longer_held")
 
 
-async def _timed_out(r, tasks, timeout: float) -> None:
+async def _timed_out(r, tasks, timeout: float, left_running) -> None:
     """
     After a timeout: invalidate this attempt (only the retry's outcome is accepted), and if its code
     is still running (an IO thread, or an async task that ignored the cancel), make the retry wait
@@ -569,34 +444,32 @@ async def _timed_out(r, tasks, timeout: float) -> None:
         "record a timeout", task_id))
     if new_token >= 0:
         tasks.fence_token = new_token
-    running = getattr(run.jobs.get(task_id), "left_running", None)
-    if running is not None and not running.done():
-        await recovery.mark_still_running(r, task_id, running, timeout)
+    if left_running is not None and not left_running.done():
+        await recovery.mark_still_running(r, task_id, left_running, timeout)
         tasks.after_timeout = True
 
 
-async def _record_success(r, tasks, task_json: str, result, started_at: Optional[float]) -> str:
+async def _record_success(r, tasks, task_json: str, outcome: attempt.Outcome, started_at: Optional[float]) -> str:
     """Save a successful attempt's result: "Success", or "Discarded" when it no longer holds the job."""
     task_id = tasks.task_id
     run.finishing.add(task_id)
     await _flush_progress_of(task_id)       # the last progress() before it returned isn't lost
-    encoded, dropped = _storable_result(result)
+    encoded, dropped = outcome.result, outcome.dropped
     if tasks.workflow:
         # Kept with the job, so the leader's sweep can pass it on if this worker stops before
         # telling the workflow.
-        wf_result = workflows.result_json(result)
-        if not settings.MAX_RESULT_BYTES or len(wf_result) <= settings.MAX_RESULT_BYTES:
-            await retry.with_retries(lambda _: r.hset(queueing.task_key(task_id), "wf_result", wf_result),
+        if not settings.MAX_RESULT_BYTES or len(outcome.next_input) <= settings.MAX_RESULT_BYTES:
+            await retry.with_retries(lambda _: r.hset(queueing.task_key(task_id), "wf_result", outcome.next_input),
                                 "keep a workflow step's result", task_id)
     finished_at = clock.now()
     duration_ms = round((finished_at - (started_at or finished_at)) * 1000, 1)
 
-    async def save(attempt):
+    async def save(resent):
         return Recorded(int(await r.eval(
             COMPLETE_SCRIPT, 7,
             conf.processing_key(), rkey(f"fence:{task_id}"), queueing.task_key(task_id),
             rkey(f"worker:{conf.WORKER_ID}"), rkey("stats:completed"), queueing.FINISHED_KEY, cancel_key(task_id),
-            task_json, str(tasks.fence_token), "1" if attempt else "0", task_id, encoded,
+            task_json, str(tasks.fence_token), "1" if resent else "0", task_id, encoded,
             repr(finished_at), repr(duration_ms), dropped, int(settings.RESULT_TTL), *queueing.keep_args(),
             tasks.attempt,
         )))
@@ -615,7 +488,7 @@ async def _record_success(r, tasks, task_json: str, result, started_at: Optional
 
     logger.info(f"Task {task_id} completed successfully.")
     if tasks.workflow:
-        await _workflow_step(r, tasks, "ok", result)
+        await _workflow_step(r, tasks, "ok", outcome.next_input)
     if dropped:
         logger.warning(f"Task {task_id} succeeded but its result wasn't stored: {dropped}")
     # Webhook delivery is a queued job, so it gets retries.

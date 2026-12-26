@@ -24,7 +24,8 @@ The modules:
   conf       this worker's configuration (tasks, queues, name, limits)
   state      the run's state, in one object (`run`)
   lifecycle  start, the main loop that takes jobs, stop
-  runner     running one job and recording its outcome
+  runner     one job, from popped to its recorded outcome
+  attempt    running a job's code once, wherever it runs, and what came of it
   admission  whether a job may start now (rate_limit, max_concurrency…); Defer when not
   recovery   putting jobs back on their queues
   heartbeat  the heartbeat thread and its watchdogs
@@ -44,6 +45,7 @@ from pytaskq.core import (
 )
 from pytaskq.worker import (  # noqa: E402,F401  # noqa: E402,F401
     admission,
+    attempt,
     conf,
     heartbeat,
     leader,
@@ -53,6 +55,7 @@ from pytaskq.worker import (  # noqa: E402,F401  # noqa: E402,F401
     runner,
     state,
 )
+from pytaskq.worker.attempt import JobCancelled  # noqa: E402,F401
 from pytaskq.worker.conf import (  # noqa: E402,F401  (the worker's public functions)
     check_cron_zones,
     cron_zone,
@@ -65,7 +68,6 @@ from pytaskq.worker.conf import (  # noqa: E402,F401  (the worker's public funct
 )
 from pytaskq.worker.lifecycle import consumer_task  # noqa: E402,F401
 from pytaskq.worker.runner import (  # noqa: E402,F401
-    JobCancelled,
     UnknownTaskError,
     handle_task,
 )

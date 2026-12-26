@@ -26,7 +26,8 @@ PyTaskQ runs Python functions in the background. Your app queues a job, a worker
 | &nbsp;&nbsp;`conf.py` | Its configuration: tasks, queues, name, limits (set once per process; every module reads it at call time) |
 | &nbsp;&nbsp;`state.py` | The run's state, in one object (`run`); `run.reset()` starts a new run with every field at its default |
 | &nbsp;&nbsp;`lifecycle.py` | Start (startup checks), the main loop that takes jobs, shutdown |
-| &nbsp;&nbsp;`runner.py` | Running one job and recording its outcome: success, failure (retry or dead letter), cancel; timeouts, progress |
+| &nbsp;&nbsp;`runner.py` | One job from popped to saved: may it run, then recording its outcome (success, retry or dead letter, cancel), progress |
+| &nbsp;&nbsp;`attempt.py` | Running a job's code once, in a CPU process, an IO thread or on the event loop, and turning what it did into an `Outcome`. Doesn't use Redis |
 | &nbsp;&nbsp;`admission.py` | Whether a job may start now: `rate_limit`, `max_concurrency`, an unknown task, a stuck pool. A "not now" is a `Defer` |
 | &nbsp;&nbsp;`recovery.py` | Putting jobs back on their queues: a dead worker's, this worker's own at a stop, lost pop replies |
 | &nbsp;&nbsp;`heartbeat.py` | The heartbeat thread and its watchdogs (blocked or frozen event loop, hung Redis connections) |
@@ -50,7 +51,7 @@ PyTaskQ runs Python functions in the background. Your app queues a job, a worker
 | `pytaskq/net.py` | Webhook URL safety checks |
 | `frontend/` | The dashboard (React + Vite), built into `pytaskq/static/` (not committed: CI, releases and the Dockerfile build it) |
 
-## Inside the worker: two rules that keep it simple
+## Inside the worker: three rules that keep it simple
 
 **A run's state is one object.** Everything a running worker keeps in memory (the jobs it holds, its
 `max_concurrency` leases, its paused queues, its timers) is a field of `pytaskq.worker.state.run`. A new
@@ -64,6 +65,12 @@ take it over meanwhile. Each check that says no raises a `Defer` (in `admission.
 job goes instead: back to the delayed set until a time, into the task's waiting line, back on its queue,
 or (a stale copy) dropped. `runner._run` applies it in one place. A `Defer` never uses one of the job's
 retries, and it always gives back the job's `max_concurrency` place.
+
+**Every attempt ends as an `Outcome`.** Task code runs in a CPU process, an IO thread or on the event loop.
+`attempt.run()` hides which: it runs the code with its timeout and cancel requests and returns how it
+ended, with the result as it will be stored or the error as text. The runner saves that and never touches
+what the task returned or raised. A rule about results, errors or timeouts belongs in `attempt.py`, and
+`tests/test_attempt.py` checks each one in all three places.
 
 ## What's in Redis
 
