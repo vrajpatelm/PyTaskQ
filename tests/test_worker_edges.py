@@ -408,9 +408,12 @@ async def test_heartbeats_count_as_working_from_the_first_good_beat_after_a_fail
 def test_a_loop_that_keeps_ticking_is_never_reported_blocked(caplog):
     """The other half of the blocked-loop warning: no false alarms (it told people to fix code that was fine)."""
     heart = worker.heartbeat.Heartbeat()
-    for _ in range(5):
-        worker.run.loop_tick = time.monotonic()           # the event loop ticks every second
-        heart.observe(1.0)
+    start = time.monotonic()
+    for second in range(5):
+        # The event loop ticks every second. Written out, not read from the clock: Windows' clock moves in
+        # steps of about 16 ms (before Python 3.13), so five quick reads would all be the same tick.
+        with patch.object(worker.run, "loop_tick", start + second):
+            heart.observe(1.0)
     assert heart.loop_blocked == 0
     assert "has been blocked" not in caplog.text
 
