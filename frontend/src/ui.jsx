@@ -25,7 +25,7 @@ export function Brand() {
 
 export function ThemeButton({ theme, setTheme }) {
   return (
-    <button className="btn btn-ghost btn-sm" onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
+    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setTheme(t => (t === 'dark' ? 'light' : 'dark'))}
       aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}>
       {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
     </button>
@@ -33,6 +33,6 @@ export function ThemeButton({ theme, setTheme }) {
 }
 
 export function FormError({ message }) {
-  if (!message) return null;
+  if (!message) { return null; }
   return <div className="notice notice-error" role="alert">{message}</div>;
 }

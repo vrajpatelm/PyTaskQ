@@ -78,7 +78,7 @@ export function SetupScreen({ onDone, theme, setTheme }) {
         {usernameField(username, setUsername, false)}
         <PasswordFields {...{ password, setPassword, confirm, setConfirm }} />
         <FormError message={error} />
-        <button className="btn btn-primary" disabled={busy}><KeyRound size={16} /> Create admin account</button>
+        <button type="submit" className="btn btn-primary" disabled={busy}><KeyRound size={16} /> Create admin account</button>
       </form>
     </AuthLayout>
   );
@@ -110,7 +110,7 @@ export function LoginScreen({ onDone, theme, setTheme, notice }) {
           <input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" required />
         </label>
         <FormError message={error} />
-        <button className="btn btn-primary" disabled={busy}><LogIn size={16} /> Sign in</button>
+        <button type="submit" className="btn btn-primary" disabled={busy}><LogIn size={16} /> Sign in</button>
       </form>
       <p className="muted small auth-foot">Forgot your password? Ask an admin, or run <code>pytaskq users reset-password NAME</code> on the server.</p>
     </AuthLayout>
@@ -147,7 +147,7 @@ export function InviteScreen({ token, onDone, onCancel, theme, setTheme }) {
       {loadError ? (
         <>
           <FormError message={loadError} />
-          <button className="btn btn-secondary" onClick={onCancel}>Go to sign in</button>
+          <button type="button" className="btn btn-secondary" onClick={onCancel}>Go to sign in</button>
         </>
       ) : !invite ? (
         <p className="muted">Checking your invite…</p>
@@ -160,9 +160,9 @@ export function InviteScreen({ token, onDone, onCancel, theme, setTheme }) {
             {usernameField(username, setUsername, true)}
             <PasswordFields {...{ password, setPassword, confirm, setConfirm }} />
             <FormError message={error} />
-            <button className="btn btn-primary" disabled={busy}><UserPlus size={16} /> Create my account</button>
+            <button type="submit" className="btn btn-primary" disabled={busy}><UserPlus size={16} /> Create my account</button>
           </form>
-          <p className="muted small auth-foot">Already have an account? <button className="link" onClick={onCancel}>Sign in</button></p>
+          <p className="muted small auth-foot">Already have an account? <button type="button" className="link" onClick={onCancel}>Sign in</button></p>
         </>
       )}
     </AuthLayout>

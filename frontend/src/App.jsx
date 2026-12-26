@@ -44,7 +44,7 @@ function StatusBadge({ status }) {
 
 // A running job's own report of how far it got (pytaskq.progress()).
 function JobProgress({ t, wide }) {
-  if (t.status !== 'Processing' || t.progress === undefined || t.progress === null || t.progress === '') return null;
+  if (t.status !== 'Processing' || t.progress === undefined || t.progress === null || t.progress === '') { return null; }
   const pct = Math.max(0, Math.min(100, Number(t.progress) || 0));
   return (
     <div className={`job-progress ${wide ? 'wide' : ''}`} title={t.progress_message || `${pct}%`}>
@@ -57,8 +57,8 @@ function JobProgress({ t, wide }) {
 }
 
 function TypeIcon({ type }) {
-  if (type === 'cpu') return <Cpu size={14} aria-label="CPU task" />;
-  if (type === 'async') return <Waves size={14} aria-label="Async task" />;
+  if (type === 'cpu') { return <Cpu size={14} aria-label="CPU task" />; }
+  if (type === 'async') { return <Waves size={14} aria-label="Async task" />; }
   return <Zap size={14} aria-label="I/O task" />;
 }
 
@@ -68,7 +68,7 @@ function Toasts({ toasts, dismiss }) {
       {toasts.map(t => (
         <div key={t.id} className={`toast toast-${t.type}`}>
           <span>{t.msg}</span>
-          <button className="icon-btn" onClick={() => dismiss(t.id)} aria-label="Dismiss"><X size={14} /></button>
+          <button type="button" className="icon-btn" onClick={() => dismiss(t.id)} aria-label="Dismiss"><X size={14} /></button>
         </div>
       ))}
     </div>
@@ -103,7 +103,7 @@ function Lifecycle({ m, onAdvice }) {
         {full || nearly ? (
           <div className="stage-note queue-full" role="status">
             {full ? `${which} full: new jobs are refused.` : `${which} nearly full.`}{' '}
-            <button className="link" onClick={onAdvice}>What to change</button>
+            <button type="button" className="link" onClick={onAdvice}>What to change</button>
           </div>
         ) : (
           <div className="stage-note split">
@@ -151,7 +151,7 @@ function QueueStrip({ m, active, onPick, canOperate, notify }) {
         const stranded = q.total > 0 && q.workers === 0 && !q.paused;
         return (
           <div key={q.name} className={`queue-chip-wrap ${q.paused ? 'paused' : ''}`}>
-            <button className={`queue-chip ${stranded ? 'stranded' : ''} ${q.paused ? 'paused' : ''} ${active === q.name ? 'active' : ''}`}
+            <button type="button" className={`queue-chip ${stranded ? 'stranded' : ''} ${q.paused ? 'paused' : ''} ${active === q.name ? 'active' : ''}`}
               aria-pressed={active === q.name} onClick={() => onPick(active === q.name ? '' : q.name)}
               title={q.paused ? `Paused: workers don't start new jobs from '${q.name}'`
                 : stranded ? 'Jobs are waiting but no running worker serves this queue' : `Show jobs on queue '${q.name}'`}>
@@ -163,7 +163,7 @@ function QueueStrip({ m, active, onPick, canOperate, notify }) {
               </span>
             </button>
             {canOperate && (
-              <button className="icon-btn queue-pause" onClick={() => toggle(q)} disabled={busy === q.name}
+              <button type="button" className="icon-btn queue-pause" onClick={() => toggle(q)} disabled={busy === q.name}
                 aria-label={q.paused ? `Resume queue ${q.name}` : `Pause queue ${q.name}`}
                 title={q.paused ? 'Resume: workers take jobs from this queue again' : 'Pause: stop starting new jobs from this queue'}>
                 {q.paused ? <Play size={14} /> : <Pause size={14} />}
@@ -210,19 +210,19 @@ const GROUP_MIN = 3;
 function groupRuns(tasks) {
   const out = [];
   for (const t of tasks) {
-    const last = out[out.length - 1];
-    if (last && last.task_name === t.task_name && last.status === t.status) last.items.push(t);
-    else out.push({ task_name: t.task_name, status: t.status, items: [t] });
+    const last = out.at(-1);
+    if (last && last.task_name === t.task_name && last.status === t.status) { last.items.push(t); }
+    else { out.push({ task_name: t.task_name, status: t.status, items: [t] }); }
   }
   // Key by the oldest job: new arrivals join at the top without closing an open group
-  for (const g of out) g.key = g.items[g.items.length - 1].task_id;
+  for (const g of out) { g.key = g.items.at(-1).task_id; }
   return out;
 }
 
 function JobRow({ t, onOpen, nested }) {
   return (
     <tr className={nested ? 'nested' : undefined} onClick={() => onOpen(t.task_id)} tabIndex={0}
-      onKeyDown={e => { if (e.key === 'Enter') onOpen(t.task_id); }}>
+      onKeyDown={e => { if (e.key === 'Enter') { onOpen(t.task_id); } }}>
       <td><StatusBadge status={t.status} /></td>
       <td>
         <div className="task-name">{t.task_name}</div>
@@ -237,7 +237,7 @@ function JobRow({ t, onOpen, nested }) {
 }
 
 function GroupRow({ g, open, toggle }) {
-  const newest = g.items[0], oldest = g.items[g.items.length - 1];
+  const newest = g.items[0], oldest = g.items.at(-1);
   const timed = g.items.filter(t => t.duration_ms !== undefined && t.duration_ms !== null && t.duration_ms !== '');
   const avg = timed.length ? timed.reduce((a, t) => a + Number(t.duration_ms), 0) / timed.length : null;
   return (
@@ -281,13 +281,13 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
   // Hold the list still while you're reading it: pointer over it, scrolled
   // down into it, or paused. Held rows still update their status in place.
   const hold = () => setFrozen(f => f ?? tasks);
-  const release = (still) => { if (!still) setFrozen(null); };
+  const release = (still) => { if (!still) { setFrozen(null); } };
   useEffect(() => {
     const onScroll = () => {
       const down = (tableRef.current?.getBoundingClientRect().top ?? 0) < 0;
       setScrolled(down);
-      if (down) setFrozen(f => f ?? tasks);
-      else if (!paused && !hovering) setFrozen(null);
+      if (down) { setFrozen(f => f ?? tasks); }
+      else if (!paused && !hovering) { setFrozen(null); }
     };
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
@@ -295,7 +295,7 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
   const held = frozen !== null;
 
   const shown = useMemo(() => {
-    if (!frozen) return tasks;
+    if (!frozen) { return tasks; }
     const latest = new Map(tasks.map(t => [t.task_id, t]));
     return frozen.map(t => latest.get(t.task_id) || t);
   }, [frozen, tasks]);
@@ -314,7 +314,7 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
   const groups = useMemo(() => groupRuns(shown), [shown]);
   const toggleGroup = key => setOpenGroups(s => {
     const n = new Set(s);
-    if (n.has(key)) n.delete(key); else n.add(key);
+    if (n.has(key)) { n.delete(key); } else { n.add(key); }
     return n;
   });
 
@@ -323,7 +323,7 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
       <div className="toolbar">
         <div className="chips" role="tablist" aria-label="Filter by status">
           {FILTERS.map(f => (
-            <button key={f.id || 'all'} role="tab" aria-selected={filter === f.id}
+            <button type="button" key={f.id || 'all'} role="tab" aria-selected={filter === f.id}
               className={`chip ${filter === f.id ? 'active' : ''}`} onClick={() => changeFilter(setFilter)(f.id)}>
               {f.label}
             </button>
@@ -340,7 +340,7 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
             <option value="">All tasks</option>
             {taskNames.map(n => <option key={n} value={n}>{n}</option>)}
           </select>
-          <form className="lookup" onSubmit={e => { e.preventDefault(); if (lookup.trim()) onOpen(lookup.trim()); }}>
+          <form className="lookup" onSubmit={e => { e.preventDefault(); if (lookup.trim()) { onOpen(lookup.trim()); } }}>
             <Search size={14} />
             <input value={lookup} onChange={e => setLookup(e.target.value)} placeholder="Find a job by ID" aria-label="Find a job by ID" />
           </form>
@@ -354,11 +354,11 @@ function JobsView({ tasks, filter, setFilter, nameFilter, setNameFilter, queueFi
         </label>
         <div className="list-bar-right">
           {waiting > 0 && (
-            <button className="new-jobs" onClick={showNew}>
+            <button type="button" className="new-jobs" onClick={showNew}>
               <ArrowUp size={14} /> {waiting}{waiting >= 100 ? '+' : ''} new job{waiting === 1 ? '' : 's'}
             </button>
           )}
-          <button className="btn btn-ghost btn-sm" onClick={() => (paused ? showNew() : (setPaused(true), hold()))}
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => (paused ? showNew() : (setPaused(true), hold()))}
             aria-pressed={paused} title={paused ? 'Show new jobs as they arrive' : 'Keep this list still'}>
             {paused ? <><Play size={13} /> Resume</> : <><Pause size={13} /> Pause</>}
           </button>
@@ -418,7 +418,7 @@ function TaskDrawer({ taskId, onClose, notify, refreshKey, canOperate }) {
 
   useEffect(() => { load(); }, [load, refreshKey]);
   useEffect(() => {
-    const onKey = e => { if (e.key === 'Escape') onClose(); };
+    const onKey = e => { if (e.key === 'Escape') { onClose(); } };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
@@ -443,7 +443,7 @@ function TaskDrawer({ taskId, onClose, notify, refreshKey, canOperate }) {
             <h2>{task?.task_name || 'Job details'}</h2>
             <code className="task-id">{taskId}</code>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={18} /></button>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close"><X size={18} /></button>
         </header>
 
         {error && <div className="notice notice-error">{error}</div>}
@@ -484,7 +484,7 @@ function TaskDrawer({ taskId, onClose, notify, refreshKey, canOperate }) {
             <div className="drawer-actions">
               <CopyButton text={taskId} />
               {canOperate && CANCELLABLE.has(task.status) && (
-                <button className="btn btn-danger btn-sm" onClick={cancel} disabled={busy || !!task.cancel_requested_at}>
+                <button type="button" className="btn btn-danger btn-sm" onClick={cancel} disabled={busy || !!task.cancel_requested_at}>
                   <Ban size={14} /> {task.status === 'Processing' ? (task.cancel_requested_at ? 'Stopping…' : 'Stop job') : 'Cancel job'}
                 </button>
               )}
@@ -508,11 +508,11 @@ function WorkflowsView({ onOpen, notify, canOperate, refreshKey }) {
   const [openWf, setOpenWf] = useState(null);
   useEffect(() => {
     let live = true;
-    api('/workflows?limit=100').then(d => { if (live) setItems(d.workflows || []); }).catch(() => live && setItems([]));
+    api('/workflows?limit=100').then(d => { if (live) { setItems(d.workflows || []); } }).catch(() => live && setItems([]));
     return () => { live = false; };
   }, [refreshKey]);
 
-  if (items === null) return <div className="panel"><div className="empty">Loading workflows…</div></div>;
+  if (items === null) { return <div className="panel"><div className="empty">Loading workflows…</div></div>; }
   if (!items.length) {
     return (
       <div className="panel">
@@ -540,7 +540,7 @@ await app.workflow(chain(
               const took = w.finished_at && w.created_at ? (w.finished_at - w.created_at) * 1000 : null;
               return (
                 <tr key={w.workflow_id} onClick={() => setOpenWf(w.workflow_id)} tabIndex={0}
-                  onKeyDown={e => { if (e.key === 'Enter') setOpenWf(w.workflow_id); }}>
+                  onKeyDown={e => { if (e.key === 'Enter') { setOpenWf(w.workflow_id); } }}>
                   <td><WfBadge status={w.status} /></td>
                   <td>
                     <div className="task-name">{w.name}</div>
@@ -579,14 +579,14 @@ function WorkflowDetail({ id, onClose, onOpenJob, notify, canOperate, refreshKey
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => api(`/workflows/${encodeURIComponent(id)}`).then(setWf).catch(e => notify('error', e.message)),
     [id, notify]);
-  useEffect(() => { load(); }, [load, refreshKey]);
+  useEffect(() => { void load(); }, [load, refreshKey]);
   const act = async (path, done) => {
     setBusy(true);
-    try { const res = await api(path, { method: 'POST' }); notify('success', done(res)); load(); }
+    try { const res = await api(path, { method: 'POST' }); notify('success', done(res)); void load(); }
     catch (e) { notify('error', e.message); }
     finally { setBusy(false); }
   };
-  if (!wf) return null;
+  if (!wf) { return null; }
   const hasFailed = wf.stages.some(st => st.steps.some(s => s.status === 'DeadLetter' || s.status === 'Failed'));
   // A Failed workflow waits for its failed steps (retry) or can be cancelled; with on_failure="continue"
   // it went on without them, so there is nothing to retry.
@@ -601,19 +601,19 @@ function WorkflowDetail({ id, onClose, onOpenJob, notify, canOperate, refreshKey
         </div>
         <div className="wf-actions">
           {canOperate && (wf.status === 'Running' || wf.status === 'Failed') && (
-            <button className="btn btn-danger btn-sm" disabled={busy}
+            <button type="button" className="btn btn-danger btn-sm" disabled={busy}
               onClick={() => act(`/workflows/${encodeURIComponent(id)}/cancel`, () => 'Workflow cancelled.')}>
               <Ban size={14} /> Cancel workflow
             </button>
           )}
           {canOperate && hasFailed && wf.status === 'Failed' && (
-            <button className="btn btn-secondary btn-sm" disabled={busy}
+            <button type="button" className="btn btn-secondary btn-sm" disabled={busy}
               onClick={() => act(`/workflows/${encodeURIComponent(id)}/retry`,
                 r => `Retrying ${r.retried} failed step${r.retried === 1 ? '' : 's'}. The workflow carries on when ${r.retried === 1 ? 'it succeeds' : 'they succeed'}.`)}>
               <RotateCcw size={14} /> Retry failed steps
             </button>
           )}
-          <button className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>Close</button>
         </div>
       </header>
       <ol className="wf-stages">
@@ -623,7 +623,7 @@ function WorkflowDetail({ id, onClose, onOpenJob, notify, canOperate, refreshKey
             {st.steps.map(step => {
               const ran = !['Pending', 'Skipped', 'Gone'].includes(step.status);
               return (
-                <button key={step.step_id} className="wf-step" disabled={!ran}
+                <button type="button" key={step.step_id} className="wf-step" disabled={!ran}
                   onClick={() => ran && onOpenJob(step.step_id)}
                   title={step.error || (ran ? 'Open this job' : 'Hasn\'t run')}>
                   <span className="wf-step-name">{step.task}</span>
@@ -662,10 +662,10 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
   const run = async (cursor = null) => {
     setBusy(true); setError('');
     const params = new URLSearchParams({ limit: '50' });
-    for (const k of ['q', 'status', 'task_name', 'queue']) if (form[k]) params.set(k, form[k]);
-    if (form.since) params.set('since', String(toUnix(form.since)));
-    if (form.until) params.set('until', String(toUnix(form.until)));
-    if (cursor) params.set('cursor', cursor);
+    for (const k of ['q', 'status', 'task_name', 'queue']) { if (form[k]) { params.set(k, form[k]); } }
+    if (form.since) { params.set('since', String(toUnix(form.since))); }
+    if (form.until) { params.set('until', String(toUnix(form.until))); }
+    if (cursor) { params.set('cursor', cursor); }
     try {
       const d = await api(`/tasks/history?${params}`);
       setRows(r => (cursor ? [...r, ...d.tasks] : d.tasks));
@@ -678,7 +678,7 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
 
   return (
     <div className="panel">
-      <form className="history-form" onSubmit={e => { e.preventDefault(); run(); }}>
+      <form className="history-form" onSubmit={e => { e.preventDefault(); void run(); }}>
         <label className="lookup history-q">
           <Search size={14} />
           <input value={form.q} onChange={set('q')} placeholder="Text in the ID, arguments, result or error"
@@ -721,7 +721,7 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
             <tbody>
               {rows.map(t => (
                 <tr key={t.task_id} onClick={() => onOpen(t.task_id)} tabIndex={0}
-                  onKeyDown={e => { if (e.key === 'Enter') onOpen(t.task_id); }}>
+                  onKeyDown={e => { if (e.key === 'Enter') { onOpen(t.task_id); } }}>
                   <td><StatusBadge status={t.status} /></td>
                   <td>
                     <div className="task-name">{t.task_name}</div>
@@ -742,7 +742,7 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
             {rows.length} found · looked through {scanned.toLocaleString()} of {Number(page.kept || 0).toLocaleString()} kept jobs
           </span>
           {page.next && (
-            <button className="btn btn-ghost btn-sm" onClick={() => run(page.next)} disabled={busy}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => run(page.next)} disabled={busy}>
               {busy ? 'Searching…' : 'Look further back'}
             </button>
           )}
@@ -755,11 +755,11 @@ function HistoryView({ taskNames, queueNames, onOpen }) {
 // ── Run a task ───────────────────────────────────────────────────────────────
 
 function paramPlaceholder(p) {
-  if ('default' in p) return JSON.stringify(p.default);
-  if (p.annotation === 'int' || p.annotation === 'float') return '42';
-  if (p.annotation === 'str') return 'text';
-  if (p.annotation === 'list') return '[1, 2, 3]';
-  if (p.annotation === 'dict') return '{"key": "value"}';
+  if ('default' in p) { return JSON.stringify(p.default); }
+  if (p.annotation === 'int' || p.annotation === 'float') { return '42'; }
+  if (p.annotation === 'str') { return 'text'; }
+  if (p.annotation === 'list') { return '[1, 2, 3]'; }
+  if (p.annotation === 'dict') { return '{"key": "value"}'; }
   return 'value or JSON';
 }
 
@@ -799,7 +799,7 @@ function RunView({ registered, onQueued, notify }) {
     setBusy(true);
     try {
       const body = { task_name: name, args, kwargs, delay_seconds: Number(delay) || 0, on_success_url: webhook || null };
-      if (priority) body.priority = priority;
+      if (priority) { body.priority = priority; }
       const res = await api('/task/enqueue', { method: 'POST', body });
       notify('success', `${name} ${res.status === 'scheduled' ? 'scheduled' : 'queued'}.`, res.task_id);
       onQueued(res.task_id);
@@ -823,7 +823,7 @@ function RunView({ registered, onQueued, notify }) {
           <ul>
             {visible.map(t => (
               <li key={t.name}>
-                <button className={`task-pick ${t.name === name ? 'active' : ''}`} onClick={() => { setName(t.name); setValues({}); }}>
+                <button type="button" className={`task-pick ${t.name === name ? 'active' : ''}`} onClick={() => { setName(t.name); setValues({}); }}>
                   <span className="task-pick-name"><TypeIcon type={t.type} /> {t.name}</span>
                   {t.doc && <span className="task-pick-doc">{t.doc}</span>}
                   {(t.cron || (t.queue && t.queue !== 'default')) && (
@@ -900,15 +900,15 @@ function RunView({ registered, onQueued, notify }) {
 // ── Workers ──────────────────────────────────────────────────────────────────
 
 function uptime(s) {
-  if (s === null || s === undefined) return '—';
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+  if (s === null || s === undefined) { return '—'; }
+  if (s < 60) { return `${s}s`; }
+  if (s < 3600) { return `${Math.floor(s / 60)}m`; }
+  if (s < 86_400) { return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`; }
+  return `${Math.floor(s / 86_400)}d ${Math.floor((s % 86_400) / 3600)}h`;
 }
 
 function WorkersView({ workers }) {
-  if (workers.length === 0) return <div className="panel"><GettingStarted /></div>;
+  if (workers.length === 0) { return <div className="panel"><GettingStarted /></div>; }
   return (
     <div className="panel">
       <div className="table-wrap">
@@ -958,20 +958,20 @@ function DeadLettersView({ items, notify, onOpen, canOperate }) {
   return (
     <div className="panel">
       <div className="toolbar">
-        <p className="muted small">These jobs failed every retry. Fix the cause, then replay them. Entries marked “(invalid job)” weren't valid jobs at all; they're kept so you can see what was sent.</p>
+        <p className="muted small">These jobs failed every retry. Fix the cause, then replay them. Entries marked “(invalid job)” weren’t valid jobs at all; they’re kept so you can see what was sent.</p>
         {canOperate && <div className="toolbar-right">
-          <button className="btn btn-secondary btn-sm" onClick={() => act('/dlq/retry_all', r => `Replaying ${r.retried} job${r.retried === 1 ? '' : 's'}.`)}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => act('/dlq/retry_all', r => `Replaying ${r.retried} job${r.retried === 1 ? '' : 's'}.`)}>
             <RotateCcw size={14} /> Replay all
           </button>
           {confirmPurge ? (
             <>
-              <button className="btn btn-danger btn-sm" onClick={() => { setConfirmPurge(false); act('/dlq/purge_all', () => 'Dead letters deleted.'); }}>
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => { setConfirmPurge(false); void act('/dlq/purge_all', () => 'Dead letters deleted.'); }}>
                 Delete {items.length}
               </button>
-              <button className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(false)}>Keep them</button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(false)}>Keep them</button>
             </>
           ) : (
-            <button className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(true)}><Trash2 size={14} /> Delete all</button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmPurge(true)}><Trash2 size={14} /> Delete all</button>
           )}
         </div>}
       </div>
@@ -982,7 +982,7 @@ function DeadLettersView({ items, notify, onOpen, canOperate }) {
             {items.map(t => (
               <tr key={t.task_id}>
                 <td>
-                  <button className="link" onClick={() => onOpen(t.task_id)}>{t.task_name}</button>
+                  <button type="button" className="link" onClick={() => onOpen(t.task_id)}>{t.task_name}</button>
                   <div className="task-id">{t.invalid ? t.task_id : t.task_id.slice(0, 8)}</div>
                 </td>
                 <td className="error-cell">
@@ -993,8 +993,8 @@ function DeadLettersView({ items, notify, onOpen, canOperate }) {
                 <td className="num">{(t.retry_count || 0) + 1}</td>
                 <td>
                   {canOperate && <div className="row-actions">
-                    {!t.invalid && <button className="btn btn-secondary btn-sm" onClick={() => act(`/dlq/replay/${t.task_id}`, () => `${t.task_name} replayed.`)}><RotateCcw size={14} /> Replay</button>}
-                    <button className="btn btn-ghost btn-sm" onClick={() => act(`/dlq/purge/${t.task_id}`, () => 'Dead letter deleted.')} aria-label={`Delete ${t.task_name}`}><Trash2 size={14} /></button>
+                    {!t.invalid && <button type="button" className="btn btn-secondary btn-sm" onClick={() => act(`/dlq/replay/${t.task_id}`, () => `${t.task_name} replayed.`)}><RotateCcw size={14} /> Replay</button>}
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => act(`/dlq/purge/${t.task_id}`, () => 'Dead letter deleted.')} aria-label={`Delete ${t.task_name}`}><Trash2 size={14} /></button>
                   </div>}
                 </td>
               </tr>
@@ -1054,24 +1054,24 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
       ws.onmessage = ev => {
         const data = JSON.parse(ev.data);
         setRedisProblem(data.degraded ? (data.detail || "Can't reach Redis right now.") : null);
-        if (data.degraded) return;
-        if (data.metrics) setMetrics(data.metrics);
-        if (data.dlq) setDlq(data.dlq);
+        if (data.degraded) { return; }
+        if (data.metrics) { setMetrics(data.metrics); }
+        if (data.dlq) { setDlq(data.dlq); }
         setTick(t => t + 1);
       };
       ws.onclose = ev => {
         setConnected(false);
         if (ev.code === 4401) { window.dispatchEvent(new Event(UNAUTHORIZED_EVENT)); return; }
-        if (alive) retry = setTimeout(connect, 3000);
+        if (alive) { retry = setTimeout(connect, 3000); }
       };
       ws.onerror = () => ws.close();
     };
     connect();
-    return () => { alive = false; clearTimeout(retry); if (ws) ws.close(); };
+    return () => { alive = false; clearTimeout(retry); if (ws) { ws.close(); } };
   }, []);
 
   useEffect(() => {
-    if (connected) return;
+    if (connected) { return; }
     const poll = () => {
       api('/metrics').then(setMetrics).catch(() => {});
       api('/dlq').then(d => setDlq(d.tasks || [])).catch(() => {});
@@ -1088,9 +1088,9 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
     const run = () => {
       lastFetch.current = Date.now();
       const q = new URLSearchParams({ limit: '100' });
-      if (filter) q.set('status', filter);
-      if (nameFilter) q.set('task_name', nameFilter);
-      if (queueFilter) q.set('queue', queueFilter);
+      if (filter) { q.set('status', filter); }
+      if (nameFilter) { q.set('task_name', nameFilter); }
+      if (queueFilter) { q.set('queue', queueFilter); }
       api(`/tasks?${q}`).then(d => setTasks(d.tasks || [])).catch(() => {}).finally(() => setLoadingTasks(false));
     };
     const wait = Math.max(0, 1000 - (Date.now() - lastFetch.current));
@@ -1112,7 +1112,7 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
   const taskNames = useMemo(() => {
     const s = new Set(registered.filter(t => !t.internal).map(t => t.name));
     tasks.forEach(t => s.add(t.task_name));
-    return [...s].sort();
+    return [...s].sort((a, b) => a.localeCompare(b));
   }, [registered, tasks]);
 
   const workerCount = Math.max(metrics.worker_count || 0, workers.length);
@@ -1130,7 +1130,7 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
           <span className={`conn ${connected && !redisProblem ? 'live' : ''}`} title={redisProblem || undefined}>
             <span className="dot" /> {!connected ? 'Reconnecting…' : redisProblem ? (redisProblem.startsWith('Redis is full') ? 'Redis is full' : 'Redis unreachable') : 'Live'}
           </span>
-          <button className="user-chip" onClick={() => setTab('settings')} title="Account settings">
+          <button type="button" className="user-chip" onClick={() => setTab('settings')} title="Account settings">
             <UserRound size={14} />
             <span>{authEnabled ? me.username : 'Sign-in off'}</span>
             {authEnabled && <span className="role">{ROLE_LABEL[me.role]}</span>}
@@ -1182,7 +1182,7 @@ function Dashboard({ me, authEnabled, onSignOut, theme, setTheme }) {
         toasts={toasts.map(t => ({
           ...t,
           msg: t.taskId
-            ? <>{t.msg} <button className="link" onClick={() => { setOpenId(t.taskId); setTab('jobs'); }}>View job</button></>
+            ? <>{t.msg} <button type="button" className="link" onClick={() => { setOpenId(t.taskId); setTab('jobs'); }}>View job</button></>
             : t.msg,
         }))}
         dismiss={id => setToasts(t => t.filter(x => x.id !== id))}
@@ -1249,16 +1249,16 @@ export default function App() {
       <div className="auth-page"><main className="auth-card">
         <h1>PyTaskQ</h1>
         <p className="notice notice-error">{error}</p>
-        <button className="btn btn-secondary" onClick={refresh}>Try again</button>
+        <button type="button" className="btn btn-secondary" onClick={refresh}>Try again</button>
       </main></div>
     );
   }
-  if (!status) return <div className="auth-page"><p className="muted center">Loading…</p></div>;
-  if (status.setup_required) return <SetupScreen onDone={signedIn} {...screen} />;
+  if (!status) { return <div className="auth-page"><p className="muted center">Loading…</p></div>; }
+  if (status.setup_required) { return <SetupScreen onDone={signedIn} {...screen} />; }
   if (!status.user && invite) {
     return <InviteScreen token={invite} onDone={signedIn} {...screen}
       onCancel={() => { clearInviteFromUrl(); setInvite(null); }} />;
   }
-  if (!status.user) return <LoginScreen onDone={signedIn} notice={notice} {...screen} />;
+  if (!status.user) { return <LoginScreen onDone={signedIn} notice={notice} {...screen} />; }
   return <Dashboard me={status.user} authEnabled={status.auth_enabled} onSignOut={signOut} {...screen} />;
 }

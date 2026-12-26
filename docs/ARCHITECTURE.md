@@ -22,8 +22,19 @@ PyTaskQ runs Python functions in the background. Your app queues a job, a worker
 |---|---|
 | `pytaskq/app.py` | The SDK: `PyTaskQ()`, `@queue.task`, `.delay()`, `.schedule()`, `.apply_async()`, `.delay_sync()`, `queue.wait()` |
 | `pytaskq/core/queueing.py` | Everything that writes a job to Redis: named queues, enqueue (with idempotency keys), cancel, job history, the task registry, counting jobs |
-| `pytaskq/worker.py` | The worker: choosing its queues, taking jobs, retries, dead letters, crash recovery, the heartbeat thread, cron (with time zones), shutdown |
+| `pytaskq/worker/` | The worker, one module per job: |
+| &nbsp;&nbsp;`conf.py` | Its configuration: tasks, queues, name, limits (set once per process; every module reads it at call time) |
+| &nbsp;&nbsp;`state.py` | The run's state, in one object (`run`); `run.reset()` starts a new run with every field at its default |
+| &nbsp;&nbsp;`lifecycle.py` | Start (startup checks), the main loop that takes jobs, shutdown |
+| &nbsp;&nbsp;`runner.py` | One job from popped to saved: may it run, then recording its outcome (success, retry or dead letter, cancel), progress |
+| &nbsp;&nbsp;`attempt.py` | Running a job's code once, in a CPU process, an IO thread or on the event loop, and turning what it did into an `Outcome`. Doesn't use Redis |
+| &nbsp;&nbsp;`admission.py` | Whether a job may start now: `rate_limit`, `max_concurrency`, an unknown task, a stuck pool. A "not now" is a `Defer` |
+| &nbsp;&nbsp;`recovery.py` | Putting jobs back on their queues: a dead worker's, this worker's own at a stop, lost pop replies |
+| &nbsp;&nbsp;`heartbeat.py` | The heartbeat thread and its watchdogs (blocked or frozen event loop, hung Redis connections) |
+| &nbsp;&nbsp;`leader.py` | Leader election, cron (with time zones), moving due delayed jobs and retries, the dead-worker sweep |
+| &nbsp;&nbsp;`retry.py` | Retrying a job's outcome write until Redis answers |
 | `pytaskq/worker_scripts.py` | The worker's Lua scripts (each one atomic step in Redis), with their KEYS/ARGV contracts |
+| `pytaskq/packing.py` | Turning what a task returned or raised into plain data (`Returned`, `Raised`), in the thread or process where it ran |
 | `pytaskq/pools.py` | Where task code runs: one process per CPU job (stopped at its timeout, replaced if it dies) and IO threads |
 | `pytaskq/core/clock.py` | Redis's clock, used for every time another machine compares against |
 | `pytaskq/core/redis_health.py` | Is Redis safe? Memory and eviction checks, the data-loss marker, and the "works when Redis is full" rule for scripts |
@@ -40,6 +51,29 @@ PyTaskQ runs Python functions in the background. Your app queues a job, a worker
 | `pytaskq/tracing.py` | Optional OpenTelemetry tracing |
 | `pytaskq/net.py` | Webhook URL safety checks |
 | `frontend/` | The dashboard (React + Vite), built into `pytaskq/static/` (not committed: CI, releases and the Dockerfile build it) |
+
+## Inside the worker: three rules that keep it simple
+
+**A run's state is one object.** Everything a running worker keeps in memory (the jobs it holds, its
+`max_concurrency` leases, its paused queues, its timers) is a field of `pytaskq.worker.state.run`. A new
+run calls `run.reset()`, which rebuilds every field from its default. Adding state means adding a field;
+there's no separate reset list to forget.
+
+**Every "not now" is a `Defer`.** Before a job starts, and right as it starts, the worker checks whether
+it may run here and now: does this worker have the task, is its previous attempt still running, is it
+its `rate_limit` turn, is there a `max_concurrency` place, is there a free thread, did another worker
+take it over meanwhile. Each check that says no raises a `Defer` (in `admission.py`) that says where the
+job goes instead: back to the delayed set until a time, into the task's waiting line, back on its queue,
+or (a stale copy) dropped. `runner._run` applies it in one place. A `Defer` never uses one of the job's
+retries, and it always gives back the job's `max_concurrency` place.
+
+**Every attempt ends as an `Outcome`.** Task code runs in a CPU process, an IO thread or on the event loop.
+`attempt.run()` hides which: it runs the code with its timeout and cancel requests and returns how it
+ended, with the result as it will be stored or the error as text. The task's function is wrapped in
+`packing.Packed`, which does that work where the task ran, so a big result or a slow error message never
+holds up the event loop, and the task's own objects never cross from a CPU process. The runner saves that and never touches
+what the task returned or raised. A rule about results, errors or timeouts belongs in `attempt.py`, and
+`tests/test_attempt.py` checks each one in all three places.
 
 ## What's in Redis
 
@@ -131,6 +165,10 @@ Sometimes two attempts at the same job exist at once: a worker hangs and its job
 - **It still holds the job**: its entry is in its own `processing_queue`. Taking a job away (recovery, dead-lettering after `MAX_RECOVERIES`, handing it over) removes that entry, so an attempt that lost its job changes nothing, whatever path took it.
 - **Or it already recorded this outcome**: a re-sent script after a lost reply. Each attempt has an id, stored on the record as `outcome_of`, so a repeat is recognised by identity, not guessed from the status.
 - **Or Redis lost everything about the job** (no record, no fence): no other attempt can exist, so the record is rebuilt.
+
+A job Redis lost *before* it started (it was waiting in the worker for a free slot) is adopted: the start script finds no record, so the worker lists the job as its own again and writes the record back, then starts it.
+
+**An id used again starts clean.** A job's keys don't expire together: its fence, its entry in the finished-jobs list and a cancel request can outlive its record. The enqueue script therefore removes the fence and the entry whether or not an old record is there, every way a job ends removes its cancel request, starting a workflow removes requests left for its step ids, and the history limit deletes only records of finished jobs.
 
 Each job also has a **fence token** that goes up whenever the job is taken away from an attempt (in the same script, before anything else) or an attempt times out. Starting a job and writing progress check it, so a stale attempt doesn't start or report progress either.
 

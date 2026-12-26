@@ -36,6 +36,7 @@ MAX_MESSAGE = 200
 class Job:
     task_id: str
     report: Callable[[str, Optional[float], Optional[str]], None]
+    task_name: str = ""
     cancel: threading.Event = field(default_factory=threading.Event)
     stop: Optional[Callable[[], object]] = None      # set by the worker while the job runs
     left_running: Optional[object] = None            # code still running after a timeout or cancel
@@ -102,8 +103,17 @@ class Unrecoverable(Exception):
 
 
 def is_permanent(exc: BaseException) -> bool:
-    """Whether retrying a job that raised `exc` can't help. The one test every path uses."""
-    return isinstance(exc, Unrecoverable) or bool(getattr(exc, "permanent", False))
+    """
+    Whether retrying a job that raised `exc` can't help. The one test every path uses. Besides
+    Unrecoverable, only `permanent = True` counts: another library's `permanent` may mean anything
+    else, or raise when it's read.
+    """
+    if isinstance(exc, Unrecoverable):
+        return True
+    try:
+        return getattr(exc, "permanent", False) is True
+    except Exception:
+        return False
 
 
 def cancelled() -> bool:
@@ -137,12 +147,20 @@ class TaskExited(Exception):
     """A task called sys.exit() / exit() or raised KeyboardInterrupt: the job fails, the worker carries on."""
 
 
-def _exited(e: BaseException) -> TaskExited:
+def exited(e: BaseException) -> TaskExited:
+    """Something raised that isn't an Exception, as an ordinary failure of the job."""
     if isinstance(e, SystemExit):
         code = e.code if e.code is not None else 0
         return TaskExited(f"The task called sys.exit({code!r}). A task can't stop the worker; the job counts as "
                           f"failed. Raise an exception instead (a library or CLI parser such as argparse or "
                           f"click may have called it).")
+    if not isinstance(e, KeyboardInterrupt):
+        try:
+            message = str(e)
+        except BaseException:
+            message = "(its message couldn't be read)"
+        return TaskExited(f"The task raised {type(e).__name__}{': ' + message if message else ''}, which isn't an "
+                          f"Exception. The job counts as failed.")
     return TaskExited(f"The task raised {type(e).__name__}. A task can't stop the worker; the job counts as "
                       f"failed. Only the worker's own Ctrl+C or SIGTERM stops it.")
 
@@ -167,7 +185,7 @@ async def _collect_async(gen) -> list:
     return [item async for item in gen]
 
 
-def _finish_value(value):
+def finish_value(value):
     """What a sync call returned, made real: run a coroutine it returned, read out a generator."""
     if inspect.isawaitable(value):
         # An `async def` behind a sync decorator: the call only created the coroutine. Run it here.
@@ -188,9 +206,9 @@ def call_task(job: Optional[Job], func, args, kwargs):
     """
     token = _current.set(job)
     try:
-        return _finish_value(func(*args, **kwargs))
+        return finish_value(func(*args, **kwargs))
     except (SystemExit, KeyboardInterrupt) as e:
-        raise _exited(e) from None
+        raise exited(e) from None
     finally:
         _current.reset(token)
 
@@ -208,7 +226,7 @@ async def acall_task(job: Optional[Job], func, args, kwargs):
             value = list(value)
         return value
     except (SystemExit, KeyboardInterrupt) as e:
-        raise _exited(e) from None
+        raise exited(e) from None
     finally:
         _current.reset(token)
 

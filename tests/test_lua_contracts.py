@@ -527,3 +527,58 @@ async def test_cancel_workflow_leaves_a_finished_one_alone(r, status):
 async def test_cancel_workflow_for_an_unknown_id_returns_nothing(r):
     assert await ev(r, workflows.CANCEL_WORKFLOW_SCRIPT, [WF, RUNNING], ["9.0", "x", "w1"]) is None
     assert not await r.exists(WF)
+
+
+# ── Every literal code an outcome script returns has a name in Python ─────────
+
+@pytest.mark.parametrize("script, codes", [
+    ("COMPLETE_SCRIPT", "Recorded"), ("FAIL_SCRIPT", "Recorded"), ("CANCELLED_RUN_SCRIPT", "Recorded"),
+    ("PUT_BACK_SCRIPT", "PutBack"), ("STARTED_SCRIPT", "Started"),
+])
+def test_every_code_an_outcome_script_returns_is_named(script, codes):
+    import re
+    from pytaskq import worker_scripts
+    returned = {int(n) for n in re.findall(r"return (-?\d+)\b", getattr(worker_scripts, script))}
+    named = {int(c) for c in getattr(worker_scripts, codes)}
+    assert returned and returned <= named, f"{script} returns {sorted(returned - named)} with no name in {codes}"
+
+
+# ── PRIORITY_POP_MANY_SCRIPT: taking jobs ─────────────────────────────────────
+
+async def test_taking_a_job_moves_it_to_the_processing_list_in_priority_order(r):
+    """The job leaves its queue and lands on the worker's list in one step: high, then default, then low."""
+    from tests.popping import pop_one
+    proc, keys = "processing_queue:atomic-w1", ("queue:high", "queue:default", "queue:low")
+    await r.lpush("queue:low", '{"task_id": "low"}')
+    await r.lpush("queue:default", '{"task_id": "default"}')
+    assert await pop_one(r, proc, *keys) == '{"task_id": "default"}'
+    assert await r.llen(proc) == 1 and await r.llen("queue:default") == 0 and await r.llen("queue:low") == 1
+    assert await pop_one(r, proc, *keys) == '{"task_id": "low"}'
+    assert await r.llen(proc) == 2 and await r.llen("queue:low") == 0
+    assert await pop_one(r, proc, *keys) is None, "nothing left: nothing moves"
+
+
+# ── RATE_SCRIPT: "the latest start" is a job, not a time ──────────────────────
+
+async def test_a_job_whose_turn_shares_the_latest_starts_time_cant_start_on_confirm(r):
+    """B really starts at 100.05; C's reserved turn is also 100.05. C confirming must wait a whole gap."""
+    def ask(now, job, slot="", mode=""):
+        return r.eval(worker.RATE_SCRIPT, 3, "turns", "started", "started_by", repr(now), "0.05", job, slot, mode)
+    assert await ask(100.0, "A") == "go"
+    assert await ask(100.01, "B") == "100.050000"
+    await r.zadd("turns", {"C": 100.05})                    # a due turn kept at the same time
+    assert await ask(100.05, "B", "100.050000") == "go"
+    answer = await ask(100.06, "C", "", "confirm")
+    assert answer != "go" and float(answer) >= 100.1 - 1e-6, "two starts 10 ms apart under a 50 ms gap"
+    assert await ask(100.07, "B", "", "confirm") == "go", "the job that really started last may confirm"
+
+
+async def test_a_worker_of_an_older_version_starting_a_job_never_lets_a_newer_one_skip_the_gap(r):
+    """Rolling upgrade: an older worker writes only the start time; a stale "who started last" must not count."""
+    def ask(now, job, slot="", mode=""):
+        return r.eval(worker.RATE_SCRIPT, 3, "turns", "started", "started_by", repr(now), "0.05", job, slot, mode)
+    assert await ask(100.0, "A") == "go"                        # a newer worker: A started (both keys written)
+    await r.set("started", "100.040000")                          # an older worker started another job at 100.04
+    answer = await ask(100.05, "A", "", "confirm")
+    assert answer != "go" and float(answer) >= 100.09 - 1e-6, "A must wait a gap after the older worker's start"
+    assert float(await r.get("started")) == 100.04, "the older worker can still read the start time"

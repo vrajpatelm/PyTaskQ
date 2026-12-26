@@ -2,6 +2,29 @@
 
 All notable changes to PyTaskQ. Versions follow [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+Fixes what a break test and two 20-minute chaos soak tests found, and reorganises the worker's code. No settings or data change; see docs/UPGRADING.md if your tests patch the worker's internals.
+
+### Fixed
+- **A Redis stall made live workers look dead.** When Redis itself didn't answer for longer than `WORKER_HEARTBEAT_TTL` (a long script, a failover, a restart), every heartbeat expired at once, and as soon as Redis answered the leader swept every worker: their running jobs ran again, each counted as a crash. The leader now judges workers dead only after its own heartbeat has worked for a full `WORKER_HEARTBEAT_TTL`, and re-checks a worker's heartbeat right before recovering it.
+- **A sweep could dead-letter healthy jobs.** Recovering a stopped worker's jobs looped until its list was empty, so it kept taking jobs a live worker took again and counted a crash each time (`MAX_RECOVERIES` reached in milliseconds). It now puts back only the jobs listed when it began.
+- **`cancel()` answered `"stopping"`, but the job ended Success** when its code finished before its worker saw the request. It now ends Cancelled (its result discarded), as documented. A job whose code *failed* with no retries left is still a dead letter, keeping its error.
+- **`rate_limit` could start two jobs at the same moment** when one job's reserved turn had the same time as another job's real start. Who started last is now recorded per job (a new key next to the start time, which keeps its format, so workers of different versions can run side by side during an upgrade).
+- **A job whose code raised something that isn't an `Exception`** (`GeneratorExit`, `gevent.Timeout`, `pytest.fail()`, a class based on `BaseException`) stayed Processing in IO and async tasks and ran again every minute, forever. It's now an ordinary failure with retries, as it was in CPU tasks.
+- **A big result or a slow error message froze the worker.** Results were encoded, and error messages read, on the event loop. That now happens in the task's own thread or process, and encoding stops at `MAX_RESULT_BYTES`. An oversized result of a CPU task no longer leaves its process, so it can't fill the worker's memory.
+- **A CPU task whose return value couldn't be pickled ran again** although its work was done. The value is now stored as its text, as in IO and async tasks. Whatever goes wrong with a result, the finished job is Success and `result_dropped` says why.
+- **An exception with its own `permanent` attribute** could lose its retries, or kill the CPU process, when that attribute raised or was any truthy value. Only `permanent = True` counts now.
+- **CPU tasks lost their last `progress()`** when it came within 0.2 s of the one before.
+- **A job that reused the id of an earlier one could vanish.** When the earlier job's record had expired, what else it left in Redis still applied to the new one: it was dropped and stayed Queued forever (if the earlier one had timed out or been recovered), its record was deleted while it waited or ran, it was cancelled by the earlier job's cancel request, or a restarted workflow's later steps were. An id used again now starts clean.
+- **Jobs waiting inside a worker when Redis lost its data** ran but stayed Processing forever, their results discarded. The worker now writes their record back first, so they finish normally and are recovered if the worker dies.
+
+### Changed
+- Running a job's code is one module, `pytaskq/worker/attempt.py`: whichever place the code runs in, it hands back a finished `Outcome` and the runner only saves it. The words used are in the new `GLOSSARY.md`.
+- The worker is now a package, `pytaskq/worker/`, one module per job (configuration, run state, main loop, running a job, admission, recovery, heartbeat, leader). `pytaskq.worker` still exports what apps and the CLI use. A run's state is one object (`worker.run`), reset as a whole when a worker starts.
+- Tests: 35 that could never fail were removed (they ran copies of old worker code, or a script PyTaskQ doesn't use); new tests cover where the worker's parts meet, a property test checks `rate_limit` spacing, and mutation testing (planting bugs one at a time) guided tests for behaviour nothing checked.
+- Dashboard: lints with Cloudflare's Oxlint preset (`@cloudflare/oxlint-config`, type-aware). Every button now has an explicit type, so none can submit a form by accident; the task-name filter sorts alphabetically (apple before Banana). Contributors need Node.js 22.18 or later for `npm run lint`.
+
 ## 0.7.1 — 2026-11-29
 
 Fixes what a code review of 0.7.0 found: a worker that only looked dead could still overwrite a dead-lettered job, and a few slow leaks. Turns off the API schema in production. No settings or data change.

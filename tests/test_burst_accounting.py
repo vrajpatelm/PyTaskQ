@@ -20,6 +20,7 @@ from tests.test_v060 import _until, fleet, needs_redis, redis_url  # noqa: F401 
 APP = "tests.burst_tasks:queue"
 OK, FLAKY, BAD, CANCELLED = 3000, 1000, 500, 500
 IO = 8
+WORKER_SLOTS = IO + 1  # fleet workers also have one CPU slot in their overall concurrency limit
 
 pytestmark = [needs_redis, pytest.mark.skipif(sys.platform == "win32", reason="needs SIGKILL and redis-server")]
 
@@ -61,8 +62,12 @@ async def test_a_burst_with_a_killed_worker_loses_and_double_counts_nothing(flee
     start(app=APP, name="other", io=IO, env=fast)
     victim = start(app=APP, name="victim", io=IO, env=fast)
 
+    # Queue the whole burst while the queue is paused: on a loaded machine queuing one by one is slower than
+    # three workers drain it, and there would be no "mid-burst" left to kill the victim in.
+    await queueing.pause_queue(r, "default")
     kinds = await _queue_all(r)
     assert len(kinds) == OK + FLAKY + BAD + CANCELLED
+    await queueing.resume_queue(r, "default")
 
     async def busy_victim():
         done = int(await r.get(rkey("stats:completed")) or 0)
@@ -103,11 +108,11 @@ async def test_a_burst_with_a_killed_worker_loses_and_double_counts_nothing(flee
     assert await r.zcard(rkey("delayed_tasks")) == 0
     assert [k async for k in r.scan_iter(match=rkey("cancel:*"))] == [], "cancel requests left behind"
 
-    # Only the killed worker's jobs were recovered, each once, and only its running ones ran twice.
+    # Only jobs held by the killed worker were recovered, once each, within its slot limit.
     recovered = {tid for tid, (_, rec) in statuses.items() if rec}
     assert recovered <= victim_jobs, "a job the killed worker didn't hold counts a recovery"
-    assert len(recovered) <= IO and all(statuses[t][1] == "1" for t in recovered)
+    assert len(recovered) <= WORKER_SLOTS and all(statuses[t][1] == "1" for t in recovered)
     runs = Counter(ln[0] for ln in (ln.split() for ln in lead.runlog.read_text().splitlines()))
-    assert OK <= runs["ok"] <= OK + IO, "an ok job runs once, or twice if it was running when its worker died"
-    assert 2 * FLAKY <= runs["flaky"] <= 2 * FLAKY + IO
-    assert BAD <= runs["bad"] <= BAD + IO
+    assert OK <= runs["ok"] <= OK + WORKER_SLOTS, "an ok job runs once, or twice if it was running when its worker died"
+    assert 2 * FLAKY <= runs["flaky"] <= 2 * FLAKY + WORKER_SLOTS
+    assert BAD <= runs["bad"] <= BAD + WORKER_SLOTS

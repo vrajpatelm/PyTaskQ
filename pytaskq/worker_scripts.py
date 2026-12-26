@@ -1,14 +1,41 @@
 """Lua scripts the worker runs. Each one is a single atomic step in Redis."""
 
+from enum import IntEnum
 from pytaskq.core import queueing
 from pytaskq.core.keys import fill_scripts
 from pytaskq.core.redis_health import OOM_PROBE
 
 
+
+class Recorded(IntEnum):
+    """What COMPLETE_SCRIPT, FAIL_SCRIPT and CANCELLED_RUN_SCRIPT did with an attempt's outcome."""
+    ALREADY = -1        # this attempt recorded it before; only the reply was lost
+    STALE = 0           # this attempt no longer holds the job: nothing written
+    OK = 1
+    TRIMMED = 2         # FAIL_SCRIPT only: recorded, and the oldest dead letters were dropped (DLQ_LIMIT)
+    CANCELLED = 3       # COMPLETE_SCRIPT only: a cancel request was waiting, so it was recorded as Cancelled
+
+
+class PutBack(IntEnum):
+    """What PUT_BACK_SCRIPT did with one entry of a processing list."""
+    FENCE_MOVED = -2    # the job's fence changed since it was read: read it again and retry
+    NOT_LISTED = 0      # the entry wasn't in the list (already handled)
+    DONE = 1            # back on its queue
+    DROPPED = 2         # the entry was dropped: its job had finished (or wasn't a valid job)
+    DEAD_LETTERED = 3   # its worker stopped MAX_RECOVERIES times while running it
+
+
+class Started(IntEnum):
+    """What STARTED_SCRIPT found when a job was about to start."""
+    RECORD_GONE = -2    # Redis lost the job's record while it waited here: ADOPT_SCRIPT first, then start it
+    STALE = -1          # handed to another worker meanwhile: don't run it, don't touch its record
+    CANCELLED = 0
+    OK = 1
+
 # A job's record is gone while it ran (Redis was flushed or lost its data): write its basic fields back
 # from the job itself, so its outcome isn't stored as a nameless half-record.
 REBUILD_LUA = """
-local function pytaskq_rebuild(hash, payload, now)
+local function pytaskq_rebuild(hash, payload, now, when)
     if redis.call('EXISTS', hash) == 1 then return end
     local ok, job = pcall(cjson.decode, payload)
     if not ok or type(job) ~= 'table' then return end
@@ -18,7 +45,7 @@ local function pytaskq_rebuild(hash, payload, now)
     end
     redis.call('HSET', hash, 'task_name', text(job['task_name'], '(unknown)'), 'queue', text(job['queue'], 'default'),
                'priority', text(job['priority'], 'default'), 'payload', payload, 'created_at', now,
-               'note', 'Its record was missing when it finished (Redis lost its data); rebuilt from the job.')
+               'note', 'Its record was missing when it ' .. when .. ' (Redis lost its data); rebuilt from the job.')
 end
 """
 
@@ -69,41 +96,10 @@ end
 return -1
 """
 
-# Starts with OOM_PROBE: taking a job must work when Redis is full (finishing jobs frees memory).
-# KEYS: processing list, the queue lists in order [, paused-queues hash]
-# ARGV (optional): the queue name of each list; paused queues are skipped in the same step.
-# Returns the job, or nil. A list key holding another type is skipped (so one bad key can't stop
-# every queue); if nothing was found, the reply is {"PYTASKQ_WRONGTYPE", key, …} instead of nil.
-PRIORITY_POP_SCRIPT = OOM_PROBE + """
-local dest = KEYS[1]
-local last, paused, skip, bad = #KEYS, nil, {}, nil
-if #ARGV > 0 then
-    paused, last = KEYS[#KEYS], #KEYS - 1
-end
-for i = 2, last do
-    local name = ARGV[i - 1]
-    if paused and skip[name] == nil then
-        skip[name] = redis.call('HEXISTS', paused, name) == 1
-    end
-    if not (paused and skip[name]) then
-        local val = redis.pcall('RPOPLPUSH', KEYS[i], dest)
-        if type(val) == 'table' and val.err then
-            if string.find(tostring(val.err), 'WRONGTYPE', 1, true) then
-                bad = bad or {'PYTASKQ_WRONGTYPE'}
-                table.insert(bad, KEYS[i])
-            else
-                return redis.error_reply(tostring(val.err))
-            end
-        elseif val then
-            return val
-        end
-    end
-end
-return bad
-"""
-
 # Take up to N jobs in one round trip (a worker with several free slots far from Redis isn't held to one
-# job per round trip). Same order and skipping as PRIORITY_POP_SCRIPT; starts with OOM_PROBE.
+# job per round trip). Starts with OOM_PROBE: taking a job must work when Redis is full (finishing jobs
+# frees memory). Paused queues are skipped, and so is a list key holding another type (one bad key
+# can't stop every queue).
 # KEYS: processing list, the queue lists in order [, paused-queues hash]
 # ARGV: how many, then (optional) the queue name of each list
 # Returns {n, job 1 … job n, then any list keys that hold another type (skipped)}.
@@ -165,7 +161,8 @@ return 0
 #       [, the job's cancel request: deleted]
 # ARGV: payload, my fence token, strict (1 = a retry after a lost reply), task id, result,
 #       finished_at, duration_ms, result_dropped, result TTL, jobs kept, task-key prefix [, attempt id]
-# Returns 1 saved, 0 stale attempt (it no longer holds the job), -1 already saved by this attempt;
+# Returns 1 saved, 3 cancelled (a cancel request was waiting: recorded as Cancelled, result discarded),
+# 0 stale attempt (it no longer holds the job), -1 already saved by this attempt;
 # a PYTASKQ_WRONGTYPE error (nothing written) when a key holds another type.
 COMPLETE_SCRIPT = queueing.KEEP_LUA + queueing.TYPE_LUA + REBUILD_LUA + OWNER_LUA + """
 local bad = pytaskq_need(KEYS[1], 'list') or pytaskq_need(KEYS[3], 'hash') or pytaskq_need(KEYS[6], 'zset')
@@ -177,7 +174,21 @@ if owner == 'stale' then
     redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
     return 0
 end
-pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[6])
+pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[6], 'finished')
+local by = KEYS[7] and redis.call('GET', KEYS[7])
+if by then
+    -- cancel() answered "stopping" while it ran: it ends Cancelled, even though its code got to the end
+    redis.call('HSET', KEYS[3], 'task_id', ARGV[4], 'status', 'Cancelled', 'finished_at', ARGV[6],
+               'duration_ms', ARGV[7], 'error', '', 'cancelled_by', by,
+               'note', 'Cancelled while running. Its code finished before its worker stopped it; the result was discarded.')
+    redis.call('HDEL', KEYS[3], 'result', 'result_dropped', 'wf_result')
+    if attempt ~= '' then redis.call('HSET', KEYS[3], 'outcome_of', attempt) end
+    redis.call('EXPIRE', KEYS[3], tonumber(ARGV[9]))
+    pytaskq_keep(KEYS[6], ARGV[4], ARGV[6], tonumber(ARGV[10]), ARGV[11])
+    redis.call('DEL', KEYS[7])
+    redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
+    return 3
+end
 redis.call('HSET', KEYS[3], 'task_id', ARGV[4], 'status', 'Success', 'result', ARGV[5],
            'finished_at', ARGV[6], 'duration_ms', ARGV[7], 'error', '')
 if attempt ~= '' then redis.call('HSET', KEYS[3], 'outcome_of', attempt) end
@@ -218,7 +229,7 @@ if owner == 'stale' then
     redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
     return 0
 end
-pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[10])
+pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[10], 'finished')
 redis.pcall('INCR', KEYS[6])                       -- counters only: a broken one never loses a job
 redis.pcall('HINCRBY', KEYS[5], 'failed', 1)
 local trimmed = 0
@@ -247,7 +258,7 @@ return 1 + trimmed
 # Put a job from a processing list back on its queue, only if it's still listed
 # (a job that just finished is never queued again).
 # KEYS: processing list, fence, target list, task hash, queue-name set, the queue's wake list
-#       [, dlq, finished-jobs set, failed counter: only with a recovery limit]
+#       [, dlq, finished-jobs set, failed counter, the job's cancel request: only with a recovery limit]
 # ARGV: payload as listed, new payload, fence value read before ("" = none), new fence, note, "front" | "back",
 #       queue name [, recovery limit (0 = none), dead-letter entry, now, result TTL, dead-letter limit, jobs kept,
 #       task-key prefix, error]
@@ -283,6 +294,7 @@ if limit > 0 and status == 'Processing' then
         local id = redis.call('HGET', KEYS[4], 'task_id')
         if id then pytaskq_keep(KEYS[8], id, ARGV[10], tonumber(ARGV[13]), ARGV[14]) end
         redis.pcall('INCR', KEYS[9])
+        if KEYS[10] then redis.call('DEL', KEYS[10]) end
         redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
         return 3
     end
@@ -416,7 +428,7 @@ return 0
 # gives its turn back.
 # The time is Redis's own (TIME), read inside the script: a time computed by the worker before sending
 # could be stale or skewed, letting two workers start closer than the gap.
-# KEYS: the task's turns, its last start
+# KEYS: the task's turns, its last start (the time) [, who started last ("<time> <task id>")]
 # ARGV: now ("" = Redis's clock; a fixed time for tests), seconds between starts, task id, this job's turn ("")
 #       [, "confirm": the job got its "go" earlier and is really starting now (it waited for a thread)]
 # Returns "go" (start now; recorded as the latest start) or the time of its (new) turn. With "confirm", a job
@@ -428,7 +440,8 @@ if not now then
     now = tonumber(t[1]) + tonumber(t[2]) / 1000000
 end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 2 * gap - 1)
-local last_start = tonumber(redis.call('GET', KEYS[2]) or '0')
+local started_raw = redis.call('GET', KEYS[2]) or '0'
+local last_start = tonumber(started_raw) or 0
 local mine = tonumber(ARGV[4] ~= '' and ARGV[4] or redis.call('ZSCORE', KEYS[1], ARGV[3]) or '')
 local ttl = math.ceil(3 * gap * 1000) + 60000
 local early = math.min(0.05, gap / 2)       -- a reserved turn this close counts as due (the gap still holds)
@@ -437,14 +450,17 @@ if mine and mine > now + early then
     mine = nil                                              -- its turn is gone: a new one below
 end
 local function start()
-    redis.call('SET', KEYS[2], string.format('%.6f', now), 'PX', ttl)
+    local t = string.format('%.6f', now)
+    redis.call('SET', KEYS[2], t, 'PX', ttl)
+    if KEYS[3] then redis.call('SET', KEYS[3], t .. ' ' .. ARGV[3], 'PX', ttl) end
     redis.call('ZADD', KEYS[1], now, ARGV[3])
     redis.call('PEXPIRE', KEYS[1], ttl)
     return 'go'
 end
-if ARGV[5] == 'confirm' then
-    local own = tonumber(redis.call('ZSCORE', KEYS[1], ARGV[3]) or '')
-    if own and math.abs(own - last_start) < 0.00001 then return start() end
+-- Confirming a "go" that is still the latest start, matched by job (another job's turn can share its time;
+-- the time must match too, in case a worker of an older version started a job since): start now.
+if ARGV[5] == 'confirm' and KEYS[3] and redis.call('GET', KEYS[3]) == started_raw .. ' ' .. ARGV[3] then
+    return start()
 end
 if mine and now >= last_start + gap * 0.999 then return start() end
 if mine and mine >= now - math.max(gap, 1.0) then
@@ -545,7 +561,7 @@ return 1
 # A job really starts: record it. (PERSIST first, so this works when Redis is full.)
 # KEYS: task hash [, cancel request [, fence]]   ARGV: field, value, … [, this attempt's fence token: with KEYS[3]]
 # Returns 1 started, 0 cancelled, -1 stale: the job was handed to another worker meanwhile (its fence
-# moved on), so this attempt must not run or touch the record.
+# moved on), so this attempt must not run or touch the record; -2 (only with KEYS[3]) the job has no record.
 STARTED_SCRIPT = """
 local unpack = unpack or table.unpack
 local last = #ARGV
@@ -556,10 +572,23 @@ if KEYS[3] then
 end
 -- Cancelled while it waited: don't start it.
 if KEYS[2] and redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+if KEYS[3] and redis.call('EXISTS', KEYS[1]) == 0 then return -2 end
 redis.call('PERSIST', KEYS[1])
 redis.call('HDEL', KEYS[1], 'progress', 'progress_message', 'progress_at', 'waiting_for')   -- a retry starts from zero
 redis.call('HSET', KEYS[1], unpack(ARGV, 1, last))
 redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
+return 1
+"""
+
+# Redis lost a job's record while the job waited in this worker (a restart without its data, a failover to a
+# replica that lagged). No other worker can have it, so this one lists it as its own again and writes its record
+# back: it runs, its outcome is saved, and it's recovered if this worker dies.
+# KEYS: processing list, task hash   ARGV: payload as listed, task id, now
+ADOPT_SCRIPT = REBUILD_LUA + """
+redis.call('LREM', KEYS[1], 1, ARGV[1])
+redis.call('LPUSH', KEYS[1], ARGV[1])
+pytaskq_rebuild(KEYS[2], ARGV[1], ARGV[3], 'started')
+redis.call('HSET', KEYS[2], 'task_id', ARGV[2])
 return 1
 """
 

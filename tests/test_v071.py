@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 import pytaskq.worker as worker
-from pytaskq import current_task_id
+from pytaskq import context, current_task_id
 from pytaskq.core import queueing
 from tests.test_v050 import env, run_one  # noqa: F401  (fixtures)
 
@@ -23,19 +23,19 @@ from tests.test_v050 import env, run_one  # noqa: F401  (fixtures)
 
 async def _take_away(r, how):
     """What the leader's sweeper does to a job whose worker looked dead, while that worker still runs it."""
-    raw = (await r.lrange(worker._processing_key(), 0, -1))[0]
+    raw = (await r.lrange(worker.conf.processing_key(), 0, -1))[0]
     if how == "recovered":
-        assert await worker._put_back(r, worker.WORKER_ID, raw, "recovered", count=False) == 1
+        assert await worker.recovery.put_back(r, worker.conf.WORKER_ID, raw, "recovered", count=False) == worker.PutBack.DONE
     else:                                                   # its worker "died" MAX_RECOVERIES times
-        with patch.object(worker, "MAX_RECOVERIES", 1):
-            assert await worker._put_back(r, worker.WORKER_ID, raw, "recovered", count=True) == 3
+        with patch.object(worker.conf, "MAX_RECOVERIES", 1):
+            assert await worker.recovery.put_back(r, worker.conf.WORKER_ID, raw, "recovered", count=True) == worker.PutBack.DEAD_LETTERED
 
 
 def _late_attempt(r, how, outcome):
     async def job():
         await _take_away(r, how)
         if outcome == "cancel":
-            worker._jobs[current_task_id()].cancel.set()
+            worker.run.jobs[current_task_id()].cancel.set()
             return "stopped late"
         if outcome == "succeed":
             return "late result"
@@ -65,7 +65,7 @@ async def test_an_attempt_that_lost_its_job_changes_nothing(env, how, outcome):
         assert await r.zcard("delayed_tasks") == 0 and await r.llen("queue:default") == 0
         assert (completed, failed) == (0, 1)
     assert "result" not in meta or meta["result"] != "late result"
-    assert await r.llen(worker._processing_key()) == 0
+    assert await r.llen(worker.conf.processing_key()) == 0
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -94,14 +94,14 @@ async def test_code_left_running_keeps_its_place_until_it_stops(env, kind):
     tasks = {"job": {"handler": _stubborn(kind), "type": kind, "max_retries": 1, "timeout": 0.2,
                      "max_concurrency": 1}}
     await queueing.enqueue(r, queueing.new_payload("job", task_id="s1", max_retries=1, timeout=0.2))
-    with patch.object(worker, "CANCEL_GRACE", 0.1):
+    with patch.object(worker.conf, "CANCEL_GRACE", 0.1):
         await run_one(r, tasks)
         assert await r.hget("task:s1", "status") == "RetryScheduled", "it timed out"
-        assert await r.zcard(worker.limit_key("running", "job")) == 1, "its place is kept while its code runs"
-        assert await r.exists(worker._still_running_key("s1")), "its retry waits for it"
+        assert await r.zcard(worker.admission.limit_key("running", "job")) == 1, "its place is kept while its code runs"
+        assert await r.exists(worker.recovery.still_running_key("s1")), "its retry waits for it"
         await asyncio.sleep(1.2)
-    assert await r.zcard(worker.limit_key("running", "job")) == 0, "given back once the code stopped"
-    assert not await r.exists(worker._still_running_key("s1"))
+    assert await r.zcard(worker.admission.limit_key("running", "job")) == 0, "given back once the code stopped"
+    assert not await r.exists(worker.recovery.still_running_key("s1"))
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -242,20 +242,20 @@ from tests.test_break_fixes import twin  # noqa: E402,F401  (fixture)
 async def test_the_first_heartbeat_claims_the_name_even_if_startup_couldnt_write(twin):
     r = twin
     # A restart while Redis was full: startup couldn't overwrite the previous run's record.
-    await r.hset(f"worker:{worker.WORKER_ID}", mapping={"boot_id": "previous-run", "pid": "1"})
-    await worker._claim_name(r)                          # the previous run is gone (no live heartbeat)
-    heart = worker._Heartbeat()
+    await r.hset(f"worker:{worker.conf.WORKER_ID}", mapping={"boot_id": "previous-run", "pid": "1"})
+    await worker.lifecycle._claim_name(r)                          # the previous run is gone (no live heartbeat)
+    heart = worker.heartbeat.Heartbeat()
     loop = asyncio.get_running_loop()
-    with patch.object(worker, "_event_loop", None):
+    with patch.object(worker.run, "event_loop", None):
         await loop.run_in_executor(None, heart.beat)
-        assert not worker._name_lost, "this process is the name's owner now"
-        assert await r.hget(f"worker:{worker.WORKER_ID}", "boot_id") == worker.BOOT_ID
+        assert not worker.run.name_lost, "this process is the name's owner now"
+        assert await r.hget(f"worker:{worker.conf.WORKER_ID}", "boot_id") == worker.conf.BOOT_ID
         await loop.run_in_executor(None, heart.beat)
-        assert not worker._name_lost
+        assert not worker.run.name_lost
         # Someone else really takes the name later: the next heartbeat notices.
-        await r.hset(f"worker:{worker.WORKER_ID}", "boot_id", "another-process")
+        await r.hset(f"worker:{worker.conf.WORKER_ID}", "boot_id", "another-process")
         await loop.run_in_executor(None, heart.beat)
-        assert worker._name_lost
+        assert worker.run.name_lost
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -264,14 +264,14 @@ async def test_the_first_heartbeat_claims_the_name_even_if_startup_couldnt_write
 
 def _watch(heart, waited, loop_ticked):
     if loop_ticked:
-        worker._loop_tick = heart._seen_tick + 1.0 if heart._seen_tick is not None else 1.0
+        worker.run.loop_tick = heart._seen_tick + 1.0 if heart._seen_tick is not None else 1.0
     heart.observe(waited)
 
 
 def test_a_paused_process_isnt_a_blocked_loop():
-    heart = worker._Heartbeat()
+    heart = worker.heartbeat.Heartbeat()
     gave_up = []
-    with patch.object(worker, "LOOP_BLOCK_GIVE_UP", 60), patch.object(worker, "_give_up_blocked",
+    with patch.object(worker.conf, "LOOP_BLOCK_GIVE_UP", 60), patch.object(worker.heartbeat, "_give_up_blocked",
                                                                       lambda s: gave_up.append(s)):
         _watch(heart, 1.0, loop_ticked=True)
         heart.observe(90.0)                                 # the whole process was paused 90 s (VM pause, SIGSTOP)
@@ -282,7 +282,7 @@ def test_a_paused_process_isnt_a_blocked_loop():
 
 
 def test_a_slow_heartbeat_isnt_a_freeze():
-    heart = worker._Heartbeat()
+    heart = worker.heartbeat.Heartbeat()
     with patch.object(heart, "frozen") as frozen:
         heart.observe(1.0, worked=6.0)                      # the beat itself took 6 s (Redis slow): not a freeze
         assert not frozen.called
@@ -317,32 +317,39 @@ async def test_waiting_inside_a_job_warns_once_per_job(env, caplog):
 # Every piece of a run's state is reset (new state can't be forgotten)
 # ═════════════════════════════════════════════════════════════════════════════
 
-def test_every_module_level_container_of_the_worker_is_reset_or_process_wide():
-    from pytaskq import context
-    kinds = (dict, set, list, asyncio.Event, context.Latest)
-    found = {name: value for name, value in vars(worker).items()
-             if isinstance(value, kinds) and not name.startswith("__")}
-    run_state = {n: v for n, v in found.items() if n not in worker._PROCESS_STATE}
-    for name, value in run_state.items():                   # leave something in each
-        if isinstance(value, dict):
-            value["leftover"] = 1
-        elif isinstance(value, (set, list)):
-            value.append("leftover") if isinstance(value, list) else value.add("leftover")
+def test_a_new_run_starts_with_every_piece_of_state_back_at_its_default():
+    """Run state is fields of one object, so a reset can't forget one (it used to be ~25 module globals)."""
+    import dataclasses
+    from pytaskq.core.throttle import Throttle
+    run = worker.run
+    for f in dataclasses.fields(run):                       # leave something in each
+        value = getattr(run, f.name)
+        if isinstance(value, (dict, set)):
+            value.update({"leftover": 1}) if isinstance(value, dict) else value.add("leftover")
         elif isinstance(value, asyncio.Event):
             value.set()
-        else:
+        elif isinstance(value, Throttle):
+            value.mark("leftover")
+        elif isinstance(value, context.Latest):
             value.put("leftover", 1.0, None)
-    worker.reset_run_state()
-    left = []
-    for name in run_state:
-        now = getattr(worker, name)
-        if isinstance(now, asyncio.Event) and now.is_set():
-            left.append(name)
-        elif isinstance(now, context.Latest) and now.take():
-            left.append(name)
-        elif isinstance(now, (dict, set, list)) and now:
-            left.append(name)
-    assert not left, f"not reset by reset_run_state() (reset them, or list them in _PROCESS_STATE): {left}"
+        else:
+            setattr(run, f.name, "leftover")
+    same = run
+    run.reset()
+    assert worker.run is same, "the same object: code holding a reference sees the new run"
+    fresh = worker.state.WorkerRun()
+    for f in dataclasses.fields(run):
+        now, default = getattr(run, f.name), getattr(fresh, f.name)
+        if isinstance(now, asyncio.Event):
+            assert not now.is_set(), f.name
+        elif isinstance(now, Throttle):
+            assert now.ready("leftover", 3600), f.name
+        elif isinstance(now, context.Latest):
+            assert not now.take(), f.name
+        elif f.name in ("loop_tick", "redis_ok_at"):
+            assert isinstance(now, float), f.name
+        else:
+            assert now == default, f.name
 
 
 # ═════════════════════════════════════════════════════════════════════════════

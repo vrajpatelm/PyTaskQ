@@ -450,7 +450,7 @@ async def test_performance_endpoint(env):
     assert body["turned_away"]["queue_full"] == 1
     assert body["api"]["redis_connections"]["max_connections"] > 0
     assert body["queue"]["capacity"] == settings.QUEUE_CAPACITY
-    assert body["suggestions"][0]["title"] == "No workers are running"
+    assert "No workers are running" in [s["title"] for s in body["suggestions"]]
     assert (await new_client().get("/system/performance")).status_code == 401
 
 

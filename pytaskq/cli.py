@@ -55,11 +55,11 @@ def cmd_worker(args):
     app = load_app(args.app)
     from pytaskq import worker
     if args.cpu_workers:
-        worker.CPU_WORKERS = args.cpu_workers
+        worker.conf.CPU_WORKERS = args.cpu_workers
     if args.io_workers:
-        worker.IO_WORKERS = args.io_workers
+        worker.conf.IO_WORKERS = args.io_workers
     if args.timeout is not None:
-        worker.TASK_TIMEOUT = args.timeout
+        worker.conf.TASK_TIMEOUT = args.timeout
     if args.queues:
         from pytaskq.core import queueing
         try:
@@ -68,18 +68,18 @@ def cmd_worker(args):
                     queueing.check_queue_name(name.strip())
         except ValueError as e:
             raise SystemExit(f"--queues: {e}") from None
-        worker.QUEUES_OVERRIDE = args.queues
+        worker.conf.QUEUES_OVERRIDE = args.queues
     if args.name:
         worker.worker_name(args.name)       # checked before anything starts
-        worker.NAME_OVERRIDE = args.name
+        worker.conf.NAME_OVERRIDE = args.name
     worker.set_tasks(app.TASKS, app_name=args.app)
     log.info(f"Starting PyTaskQ worker for app: {args.app}")
-    worker.EXIT_WHEN_STUCK = True       # don't wait at exit for task code that ignores being stopped
+    worker.conf.EXIT_WHEN_STUCK = True       # don't wait at exit for task code that ignores being stopped
     asyncio.run(worker.consumer_task())
-    if worker.EXIT_CODE or worker.THREADS_LEFT_RUNNING:
+    if worker.run.exit_code or worker.run.threads_left_running:
         # Python would wait for IO threads still stuck in task code forever; don't.
         logging.shutdown()
-        os._exit(worker.EXIT_CODE)
+        os._exit(worker.run.exit_code)
 
 
 def cmd_dashboard(args):

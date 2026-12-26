@@ -331,6 +331,9 @@ async def start(r, plan: list[list[dict]], *, name: Optional[str] = None, on_fai
         pipe.zadd(INDEX_KEY, {wf_id: now})
         pipe.zremrangebyrank(INDEX_KEY, 0, -WORKFLOWS_KEPT - 1)
         pipe.zadd(RUNNING_KEY, {wf_id: now})
+        if workflow_id:
+            # An earlier workflow with this id that was cancelled left requests to cancel its unqueued steps.
+            pipe.delete(*(rkey(f"cancel:{step_id(wf_id, s, i)}") for s, st in enumerate(plan) for i in range(len(st))))
         await pipe.execute()
     await _queue_stage(r, wf_id, plan, 0)
     logger.info(f"[Workflow] Started {wf_id} ({fields['name']}): {fields['total_steps']} step(s) in "
@@ -401,11 +404,15 @@ async def stage_input(r, wf_id: str, stage: int) -> Any:
     return values[0] if int(size) == 1 else values
 
 
-def result_json(value: Any) -> str:
-    """A step's return value as JSON for the next stage (NaN → null, values JSON can't hold → their text)."""
+def result_json(value: Any, encoded: Optional[str] = None) -> str:
+    """
+    A step's return value as JSON for the next stage (NaN → null, values JSON can't hold → their text).
+    encoded: `value` as encode_result() stores it, when that's already known.
+    """
     if isinstance(value, str):
         return json.dumps(queueing.clean_text(value))
-    encoded = queueing.encode_result_noted(value)[0]
+    if encoded is None:
+        encoded = queueing.encode_result(value)
     try:
         json.loads(encoded)
         return encoded
@@ -413,15 +420,20 @@ def result_json(value: Any) -> str:
         return json.dumps(encoded)
 
 
-async def step_finished(r, info: dict, outcome: str, value: Any = None, error: str = "") -> None:
+async def step_finished(r, info: dict, outcome: str, value: Any = None, error: str = "",
+                        encoded: Optional[str] = None) -> None:
     """
     Called by the worker when a workflow step reaches its final state.
-    outcome: "ok" (value is its result), "failed" (dead-lettered) or "cancelled".
+    outcome: "ok" (value is its result, or encoded: that result as result_json() gives it),
+    "failed" (dead-lettered) or "cancelled".
     """
     wf_id, stage, index = info.get("id"), int(info.get("stage", 0)), int(info.get("index", 0))
     if not wf_id:
         return
-    encoded = result_json(value) if outcome == "ok" else "null"
+    if outcome != "ok":
+        encoded = "null"
+    elif encoded is None:
+        encoded = result_json(value)
     limit = settings.MAX_RESULT_BYTES
     if outcome == "ok" and limit and len(encoded) > limit:
         outcome, error = "failed", (f"its result ({len(encoded):,} bytes) is over MAX_RESULT_BYTES, too big to pass "

@@ -66,20 +66,20 @@ async def authed(r):
 
 @pytest.fixture
 def wenv(r):
-    bak = worker.WORKER_ID
-    worker.WORKER_ID = "test-worker"
+    bak = worker.conf.WORKER_ID
+    worker.conf.WORKER_ID = "test-worker"
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
         yield r
-    worker.WORKER_ID = bak
+    worker.conf.WORKER_ID = bak
 
 
 async def run_attempt(r, tasks, payload):
     raw = json.dumps(payload)
-    await r.lpush(f"processing_queue:{worker.WORKER_ID}", raw)
+    await r.lpush(f"processing_queue:{worker.conf.WORKER_ID}", raw)
     pool = ThreadPoolExecutor(max_workers=1)
     sem = asyncio.Semaphore(1)
     await sem.acquire()
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, pool)
     pool.shutdown(wait=True)
 

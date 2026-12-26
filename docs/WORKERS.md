@@ -89,9 +89,12 @@ A task can't stop or wedge the worker, whatever its code does:
 | The task… | What happens |
 |---|---|
 | calls `sys.exit()` / `exit()`, raises `KeyboardInterrupt` (any task type) | The job fails with `TaskExited` (and is retried or dead-lettered as usual); the worker carries on. Only the worker's own Ctrl+C / SIGTERM stops it. |
+| raises anything else that isn't an `Exception` (`GeneratorExit`, `gevent.Timeout`, `pytest.fail()`) | The same: `TaskExited`, naming what it raised. |
 | is an `async def` behind a plain decorator, or returns a coroutine | It runs as an async task; the coroutine is awaited. |
 | returns a generator | Its items are collected into a list (its code only runs when it's read). |
 | returns text with invalid UTF-8 (a file name from `os.listdir()`) or raises with it | Stored with `\udcff`-style escapes. |
+| returns a very big result, or raises an error whose message is slow to build | That work is done in the task's own thread or process (for async tasks, a separate thread), so other jobs carry on. For IO and CPU tasks it counts toward the job's `timeout`. With `MAX_RESULT_BYTES=0`, a very big IO or async result can still hold others up for a moment. |
+| returns something that can't be stored or sent (a lock, a socket, a very deep tree) | The job succeeds: its work is done. The result is stored as its text, or `result_dropped` says why not. |
 | raises with a huge message | The error is cut to `MAX_ERROR_BYTES` (4 KB, start and end kept) before it's stored or logged. |
 | returns `NaN`, a set, bytes, an object | Stored as `null` / its text, with a warning in the log. An object whose `__str__` raises is stored as `<unreadable Name>`; the job still succeeds. |
 | is an `async def` that catches `asyncio.CancelledError` and carries on | After a timeout or cancel it gets `CANCEL_GRACE` (5 s) to stop; then it's left running in the background with a warning, its slot is freed, and its result is ignored. At shutdown the worker exits without waiting for it. |
@@ -138,7 +141,7 @@ Docker's own limit is 10 seconds by default, after which it kills the worker out
 
 ## When a worker crashes
 
-Each worker sends a heartbeat every `WORKER_HEARTBEAT_TTL / 3` seconds (10 by default). One worker, the leader, checks every 10 seconds for workers whose heartbeat is older than `WORKER_HEARTBEAT_TTL` (30 s) and puts their jobs back at the front of their queues. A job is therefore picked up again within about 40 seconds of its worker crashing. The crashed worker's CPU processes notice within a second that it's gone and exit, so they don't keep running (and holding memory) on their own.
+Each worker sends a heartbeat every `WORKER_HEARTBEAT_TTL / 3` seconds (10 by default). One worker, the leader, checks every 10 seconds for workers whose heartbeat is older than `WORKER_HEARTBEAT_TTL` (30 s) and puts their jobs back at the front of their queues. A job is therefore picked up again within about 40 seconds of its worker crashing. Right after Redis itself was unreachable, the leader first waits until its own heartbeat has worked for a full `WORKER_HEARTBEAT_TTL`: every heartbeat expired during the outage, and live workers need that long to send a new one. A sweep puts back only the jobs listed when it began, so it never chases a worker that turns out to be alive. The crashed worker's CPU processes notice within a second that it's gone and exit, so they don't keep running (and holding memory) on their own.
 
 Each time a running job comes back this way counts as a recovery. After `MAX_RECOVERIES` (3) the job goes to dead letters instead (*The worker running this job stopped 3 time(s) while running it…*), so a job that crashes whatever runs it can't stop the whole fleet. A clean stop, or a job a worker took but never started, doesn't count. Replay it from the dashboard once the cause is fixed.
 

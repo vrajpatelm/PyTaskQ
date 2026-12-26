@@ -13,6 +13,7 @@ High availability: with REDIS_SENTINELS set, the client asks Redis Sentinel
 which server is the primary and follows it through failovers (docs/REDIS.md).
 """
 
+import asyncio
 import os
 import socket
 from typing import Any, Optional
@@ -103,7 +104,7 @@ def _sentinel_kwargs() -> dict:
 def _make_sentinel_client(pool_options: dict) -> "redis.Redis":
     from redis.asyncio.sentinel import Sentinel, SentinelConnectionPool
 
-    class BlockingSentinelPool(SentinelConnectionPool, redis.BlockingConnectionPool):
+    class BlockingSentinelPool(SentinelConnectionPool, redis.BlockingConnectionPool):   # type: ignore[misc]
         """Follows the primary like Sentinel's pool, and waits for a free connection like ours."""
 
     # The primary's own timeouts go to master_for(); Sentinel's short timeouts stay in sentinel_kwargs.
@@ -144,7 +145,7 @@ def make_sync_client():
     """A small blocking client, for threads that must keep working while the event loop is busy (heartbeats)."""
     import redis as redis_sync
     from redis.retry import Retry as SyncRetry
-    options = dict(decode_responses=True, **{**socket_options(), "socket_timeout": 5}, health_check_interval=30,
+    options: dict[str, Any] = dict(decode_responses=True, **{**socket_options(), "socket_timeout": 5}, health_check_interval=30,
                    retry=SyncRetry(ExponentialBackoff(cap=0.5, base=0.05), 2, supported_errors=(RedisConnectionError,)),
                    retry_on_error=[RedisConnectionError])
     if settings.REDIS_SENTINELS:
@@ -179,7 +180,6 @@ _home: Optional[tuple] = None            # (pid, loop) that owns `r`'s connectio
 def claim(loop=None) -> None:
     """The worker and the API call this at startup: `r` belongs to their event loop."""
     global _home
-    import asyncio
     _home = (os.getpid(), loop or asyncio.get_running_loop())
 
 
@@ -192,7 +192,6 @@ def for_this_loop() -> Optional[Any]:
     global _home
     if r is not _default:
         return r
-    import asyncio
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

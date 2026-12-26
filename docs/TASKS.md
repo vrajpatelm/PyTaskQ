@@ -55,6 +55,7 @@ job["task_id"]
 ```
 
 - `.delay()` and `.delay_sync()` also accept `priority=`, `queue=`, `countdown=` (seconds to wait), `task_id=`, `on_success_url=` and `idempotency_key=` as keyword arguments, unless your function has a parameter with that name.
+- A `task_id` can be used again once its job has finished: the new job replaces the old one's record. While the first one is still waiting or running, `TaskIdInUse` is raised.
 - **Arguments are checked when you queue the job**, against the function's signature: `send_receipt.delay(1, 2, 3, 4)` raises `TypeError` at once (the job isn't queued) instead of failing in a worker after every retry.
 - **Arguments go through JSON.** Use `str`, `int`, `float`, `bool`, `None`, lists and dicts with text keys. Tuples arrive as lists. Anything that wouldn't arrive as you sent it raises `TypeError` naming the argument: a `datetime`, `set`, `bytes` or `Decimal` (send an ISO date string, a list, base64 text, a string), or a dict with non-text keys (`{1: "a"}` would arrive as `{"1": "a"}`, and `{1: "a", "1": "b"}` would lose a value).
 - **`idempotency_key`** makes a retried call safe: the same key (within `IDEMPOTENCY_TTL`, a day) returns the original job with `"duplicate": True` instead of queueing a second one. Use it whenever the caller might send the same request twice (a retry after a timeout, a double click).
@@ -120,7 +121,7 @@ await app.cancel(job_id)      # "cancelled", "stopping" or False
 | The job is… | What happens | `app.cancel()` returns |
 |---|---|---|
 | Waiting (queued, scheduled, waiting for a retry) | Removed at once. Status `Cancelled`. | `"cancelled"` |
-| Running | Its worker stops it within about a second, then its status is `Cancelled` and it isn't retried, even if its code ran to the end meanwhile (its result is ignored). | `"stopping"` |
+| Running | Its worker stops it within about a second, then its status is `Cancelled` and it isn't retried, even if its code ran to the end meanwhile (its result is discarded). If its code failed with no retries left, it's a dead letter instead, keeping its error. | `"stopping"` |
 | Finished | Nothing (`409` from the API). | `False` |
 
 Both strings are truthy, so `if await app.cancel(id):` works as before.

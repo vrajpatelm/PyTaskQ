@@ -26,16 +26,18 @@ import pytaskq.worker as worker
 from pytaskq import PyTaskQ
 from pytaskq.core import clock, queueing, redis_health
 from pytaskq.core.config import settings
+from pytaskq import context  # noqa: E402
+from tests.popping import pop_one  # noqa: E402
 
 
 @pytest.fixture
 def env(r):
-    bak = worker.WORKER_ID, list(worker.QUEUES)
-    worker.WORKER_ID = "test-worker"
-    worker._scanned_legacy = True
+    bak = worker.conf.WORKER_ID, list(worker.conf.QUEUES)
+    worker.conf.WORKER_ID = "test-worker"
+    worker.leader._scanned_legacy = True
     with patch.object(worker.redis_client, "r", r), patch("pytaskq.core.redis_client.r", r):
         yield r
-    worker.WORKER_ID, worker.QUEUES = bak
+    worker.conf.WORKER_ID, worker.conf.QUEUES = bak
 
 
 @pytest.fixture
@@ -48,7 +50,7 @@ async def client(r):
 
 async def pop(r, queues=("default",)):
     keys = worker.pop_keys(list(queues))
-    return await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), worker._processing_key(), *keys)
+    return await pop_one(r, worker.conf.processing_key(), *keys)
 
 
 async def run_one(r, tasks, queues=("default",)):
@@ -56,7 +58,7 @@ async def run_one(r, tasks, queues=("default",)):
     assert raw, "nothing to pop"
     sem = asyncio.Semaphore(1)
     await sem.acquire()
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, ThreadPoolExecutor(2))
     return json.loads(raw)["task_id"]
 
@@ -89,7 +91,7 @@ async def test_1_every_kind_of_finish_counts(env):
         await run_one(r, OK)
         await queueing.enqueue(r, queueing.new_payload("ok", task_id="c"), delay_seconds=60)
         await queueing.cancel(r, "c")
-        await r.lpush(worker._processing_key(), "not json")
+        await r.lpush(worker.conf.processing_key(), "not json")
         sem = asyncio.Semaphore(1)
         await sem.acquire()
         await worker.handle_task("not json", sem, None, None, ThreadPoolExecutor(1))
@@ -161,8 +163,8 @@ async def test_1_performance_page_shows_the_forecast(client, r):
 
 
 def test_1_cron_locks_live_hours_not_a_month():
-    assert worker.CRON_LOCK_TTL <= 4 * 3600
-    assert worker.CRON_LOCK_TTL > 3600, "must outlive clocks going back an hour"
+    assert worker.leader.CRON_LOCK_TTL <= 4 * 3600
+    assert worker.leader.CRON_LOCK_TTL > 3600, "must outlive clocks going back an hour"
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -176,10 +178,10 @@ async def test_2_every_way_onto_a_queue_wakes_a_worker(env, client):
     assert await r.llen(wake) == 1
     await queueing.enqueue(r, queueing.new_payload("ok", task_id="b"), delay_seconds=1)
     assert await r.llen(wake) == 1, "a scheduled job wakes nobody yet"
-    await worker._promote_due_tasks(now=time.time() + 5)
+    await worker.leader._promote_due_tasks(now=time.time() + 5)
     assert await r.llen(wake) == 2, "…until it's due"
     await pop(r)
-    await worker._recover_worker("test-worker", "test")
+    await worker.recovery.recover_worker("test-worker", "test")
     assert await r.llen(wake) == 3, "crash recovery"
     await queueing.enqueue(r, queueing.new_payload("bad", task_id="c"))
     await r.delete("queue:default")
@@ -198,7 +200,7 @@ async def test_2_wake_tokens_are_capped(r):
 async def test_2_idle_worker_wakes_as_soon_as_a_job_arrives(env):
     r = env
     started = time.monotonic()
-    waiting = asyncio.create_task(worker._wait_for_work(["default", "images"]))
+    waiting = asyncio.create_task(worker.lifecycle._wait_for_work(["default", "images"]))
     await asyncio.sleep(0.05)
     assert not waiting.done()
     await queueing.enqueue(r, queueing.new_payload("ok", queue="images"))
@@ -208,12 +210,12 @@ async def test_2_idle_worker_wakes_as_soon_as_a_job_arrives(env):
 
 async def test_2_idle_wait_ends_on_shutdown_and_on_its_own(env):
     started = time.monotonic()
-    with patch.object(worker, "IDLE_WAIT", 1):
-        await worker._wait_for_work(["default"])
+    with patch.object(worker.lifecycle, "IDLE_WAIT", 1):
+        await worker.lifecycle._wait_for_work(["default"])
     assert 0.9 < time.monotonic() - started < 2.5, "returns after IDLE_WAIT even with no job"
-    waiting = asyncio.create_task(worker._wait_for_work(["default"]))
+    waiting = asyncio.create_task(worker.lifecycle._wait_for_work(["default"]))
     await asyncio.sleep(0.05)
-    worker.shutdown_event.set()
+    worker.state.shutdown_event.set()
     await asyncio.wait_for(waiting, 0.5)
 
 
@@ -252,10 +254,10 @@ def test_3_bad_weights_stop_the_worker_with_a_clear_message(bad):
 
 async def _drain(r, n, schedule):
     taken = []
-    with patch.object(worker, "_SCHEDULE", schedule):
+    with patch.object(worker.conf, "SCHEDULE", schedule):
         for turn in range(n):
             keys = worker.pop_keys(["default"], turn)
-            raw = await r.eval(worker.PRIORITY_POP_SCRIPT, 1 + len(keys), "processing_queue:x", *keys)
+            raw = await pop_one(r, "processing_queue:x", *keys)
             taken.append(json.loads(raw)["priority"])
     return taken
 
@@ -298,7 +300,8 @@ def test_4_no_unprefixed_key_names_in_the_code():
            r'pytaskq:|cron_lock:|stats:|idempotency:|auth:|events:global)')
     py_lit = re.compile(r'(?<![\w.(\[])f?"' + fam)        # not d["dlq"] (a dict key)
     lua_lit = re.compile(r"'" + fam.replace('dlq"', "dlq'"))
-    root = pathlib.Path(worker.__file__).parent
+    import pytaskq
+    root = pathlib.Path(pytaskq.__file__).parent       # the whole package, worker modules included
     found = []
     for path in root.rglob("*.py"):
         if "static" in path.parts or path.name == "keys.py":
@@ -405,10 +408,10 @@ def test_5_webhook_secrets_are_compared_without_revealing_them(monkeypatch):
 
 async def test_5_worker_advertises_and_dashboard_reports(env, client, caplog):
     r = env
-    with patch.object(worker, "QUEUES", ["default"]):
+    with patch.object(worker.conf, "QUEUES", ["default"]):
         await r.hset("worker:other", mapping=_worker_record("other", RESULT_TTL=60))
         await r.zadd("active_workers", {"other": clock.now() + 30})
-        assert await worker._startup("") is True
+        assert await worker.lifecycle._startup("") is True
     assert "[Fleet] RESULT_TTL is set differently" in caplog.text and "This worker uses 86400" in caplog.text
     info = await r.hgetall("worker:test-worker")
     assert info["version"] == __import__("pytaskq").__version__ and "RESULT_TTL" in json.loads(info["settings"])
@@ -430,8 +433,8 @@ def _utc(day, hour, minute=0, second=30):
 
 
 async def _cron(r, tasks, now):
-    with patch.object(worker, "TASKS", tasks):
-        return await worker.run_due_cron_jobs(now=now)
+    with patch.object(worker.conf, "TASKS", tasks):
+        return await worker.leader.run_due_cron_jobs(now=now)
 
 
 HOURLY = {"report": {"handler": print, "cron": "0 * * * *", "type": "io"}}
@@ -442,7 +445,7 @@ async def test_6_on_time_ticks_run_once(env):
     assert await _cron(r, HOURLY, _utc(22, 9)) == 1
     assert await _cron(r, HOURLY, _utc(22, 9, 0, 40)) == 0, "same tick"
     assert await _cron(r, HOURLY, _utc(22, 10)) == 1
-    assert not await r.hgetall(worker.CRON_MISSED_KEY)
+    assert not await r.hgetall(worker.leader.CRON_MISSED_KEY)
 
 
 async def test_6_missed_ticks_are_logged_and_the_latest_runs_once(env, caplog):
@@ -451,7 +454,7 @@ async def test_6_missed_ticks_are_logged_and_the_latest_runs_once(env, caplog):
     # The workers were down from 09:30 to 13:20: the 10:00, 11:00, 12:00 and 13:00 runs were missed.
     assert await _cron(r, HOURLY, _utc(22, 13, 20)) == 1
     assert "report missed 4 run(s)" in caplog.text and "Running the latest one now" in caplog.text
-    assert await r.hget(worker.CRON_MISSED_KEY, "report") == "4"
+    assert await r.hget(worker.leader.CRON_MISSED_KEY, "report") == "4"
     job_id = (await r.lrange(queueing.RECENT_KEY, 0, 0))[0]
     assert "Late run for the 2026-11-22T13:00:00+00:00 tick" in await r.hget(f"task:{job_id}", "note")
     assert await _cron(r, HOURLY, _utc(22, 13, 50)) == 0, "caught up: nothing more until 14:00"
@@ -463,16 +466,16 @@ async def test_6_catch_up_can_be_turned_off(env, caplog):
     tasks = {"report": {**HOURLY["report"], "catch_up": False}}
     await _cron(r, tasks, _utc(22, 9))
     assert await _cron(r, tasks, _utc(22, 13, 20)) == 0
-    assert "Not catching up" in caplog.text and await r.hget(worker.CRON_MISSED_KEY, "report") == "4"
+    assert "Not catching up" in caplog.text and await r.hget(worker.leader.CRON_MISSED_KEY, "report") == "4"
     with patch.object(settings, "CRON_CATCH_UP", False):
         await _cron(r, HOURLY, _utc(22, 16, 30))
-    assert await r.hget(worker.CRON_MISSED_KEY, "report") == "7"
+    assert await r.hget(worker.leader.CRON_MISSED_KEY, "report") == "7"
 
 
 async def test_6_a_new_cron_task_doesnt_count_the_past_as_missed(env):
     r = env
     assert await _cron(r, HOURLY, _utc(22, 9, 40)) == 0
-    assert not await r.hgetall(worker.CRON_MISSED_KEY)
+    assert not await r.hgetall(worker.leader.CRON_MISSED_KEY)
     assert await _cron(r, HOURLY, _utc(22, 10)) == 1
 
 
@@ -512,7 +515,7 @@ async def _start(r, tasks, queues=("default",)):
     await sem.acquire()
 
     async def go():
-        with patch.object(worker, "TASKS", tasks):
+        with patch.object(worker.conf, "TASKS", tasks):
             await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, ThreadPoolExecutor(2))
     job = asyncio.create_task(go())
     await asyncio.sleep(0.05)
@@ -531,18 +534,18 @@ async def test_7a_max_concurrency_holds_across_workers_and_waiting_uses_no_retri
     for i in range(3):
         await queueing.enqueue(r, queueing.new_payload("login", [i], task_id=f"l{i}"))
     _, a = await _start(r, tasks)
-    worker.WORKER_ID = "other-worker"                    # the limit counts every worker's jobs
+    worker.conf.WORKER_ID = "other-worker"                    # the limit counts every worker's jobs
     _, b = await _start(r, tasks)
     _, c = await _start(r, tasks)
     assert c.done(), "the third job doesn't wait inside the worker: it goes back to the delayed set"
     assert [await r.hget(f"task:l{i}", "status") for i in range(3)] == ["Processing", "Processing", "Queued"]
     assert "2 'login' job(s) are already running (max_concurrency=2)" in await r.hget("task:l2", "waiting_for")
-    assert await r.zcard("delayed_tasks") == 1 and await r.zcard(worker.limit_key("running", "login")) == 2
+    assert await r.zcard("delayed_tasks") == 1 and await r.zcard(worker.admission.limit_key("running", "login")) == 2
     gate.set()
     await asyncio.gather(a, b)
     # 0.6: the finishing jobs give their place back, and the one waiting is moved onto its queue at
     # once with the place kept for it (no polling, oldest first).
-    assert await r.zrange(worker.limit_key("running", "login"), 0, -1) == ["l2@promoted"]
+    assert await r.zrange(worker.admission.limit_key("running", "login"), 0, -1) == ["l2@promoted"]
     assert await r.zcard("delayed_tasks") == 0 and await r.llen("queue:default") == 1
     _, c = await _start(r, tasks)
     await c
@@ -554,7 +557,7 @@ async def test_7a_max_concurrency_holds_across_workers_and_waiting_uses_no_retri
 async def test_7a_a_dead_workers_places_free_up_and_live_ones_are_renewed(env):
     import fakeredis
     r = env
-    key = worker.limit_key("running", "login")
+    key = worker.admission.limit_key("running", "login")
     await r.zadd(key, {"crashed-1": time.time() - 1, "crashed-2": time.time() - 1})
     gate = asyncio.Event()
 
@@ -565,22 +568,22 @@ async def test_7a_a_dead_workers_places_free_up_and_live_ones_are_renewed(env):
     await queueing.enqueue(r, queueing.new_payload("login", [], task_id="l0"))
     _, job = await _start(r, tasks)
     assert await r.hget("task:l0", "status") == "Processing", "expired leases don't count"
-    lease = worker._lease_of["l0"]
-    assert lease.startswith("l0@") and worker._leases == {lease: key}, "one lease per attempt (0.6)"
+    lease = worker.run.lease_of["l0"]
+    assert lease.startswith("l0@") and worker.run.leases == {lease: key}, "one lease per attempt (0.6)"
     sync = fakeredis.FakeRedis(decode_responses=True)
     sync.zadd(key, {lease: 1})
-    worker._renew_leases(sync, 1000.0)
-    assert sync.zscore(key, lease) == 1000.0 + worker.LEASE_TTL and sync.pttl(key) > 0
+    worker.admission.renew_leases(sync, 1000.0)
+    assert sync.zscore(key, lease) == 1000.0 + worker.admission.LEASE_TTL and sync.pttl(key) > 0
     sync.zadd(key, {lease: 1})
     with patch.object(worker.redis_client, "make_sync_client", lambda: sync):
-        worker._Heartbeat().beat()                    # the heartbeat thread does it every few seconds
+        worker.heartbeat.Heartbeat().beat()                    # the heartbeat thread does it every few seconds
     assert sync.zscore(key, lease) > time.time()
     sync.delete(key)
-    worker._renew_leases(sync, 1000.0)
+    worker.admission.renew_leases(sync, 1000.0)
     assert not sync.exists(key), "renewing never re-creates a lease that's gone"
     gate.set()
     await job
-    assert worker._leases == {}
+    assert worker.run.leases == {}
 
 
 # ── 7b. rate_limit ───────────────────────────────────────────────────────────
@@ -591,23 +594,28 @@ async def test_7b_rate_limit_reserves_one_start_time_per_job(env):
                       "rate_limit": "2/s", "rate_interval": 0.5}}
     for i in range(3):
         await queueing.enqueue(r, queueing.new_payload("call", [i], task_id=f"c{i}"))
-    with patch.object(worker, "RATE_HOLD", 0):            # wait in the delayed set, not in place
+    with patch.object(worker.admission, "RATE_HOLD", 0):            # wait in the delayed set, not in place
         for _ in range(3):
             await run_one(r, tasks)
     assert await r.hget("task:c0", "status") == "Success"
-    t0 = float(await r.get(worker.limit_key("started", "call")))      # Redis's clock, when c0 started
+    t0 = await _last_start(r, "call")      # Redis's clock, when c0 started
     slots = sorted(score for _, score in await r.zrange("delayed_tasks", 0, -1, withscores=True))
     assert slots == pytest.approx([t0 + 0.5, t0 + 1.0], abs=0.01), "evenly spread, reserved once"
     assert "Waiting for its turn under rate_limit=2/s" in await r.hget("task:c1", "waiting_for")
     # At its time the job runs without reserving another turn.
     await asyncio.sleep(max(0.0, slots[0] - time.time()) + 0.05)
-    await worker._promote_due_tasks(now=slots[0] + 0.01)
-    with patch.object(worker, "RATE_HOLD", 0):
+    await worker.leader._promote_due_tasks(now=slots[0] + 0.01)
+    with patch.object(worker.admission, "RATE_HOLD", 0):
         await run_one(r, tasks)
     assert await r.hget("task:c1", "status") == "Success"
-    turns = dict(await r.zrange(worker.limit_key("turns", "call"), 0, -1, withscores=True))
+    turns = dict(await r.zrange(worker.admission.limit_key("turns", "call"), 0, -1, withscores=True))
     assert turns["c1"] >= slots[0] and turns["c2"] == pytest.approx(t0 + 1.0, abs=0.01)
-    assert float(await r.get(worker.limit_key("started", "call"))) == turns["c1"], "c1's start is the latest"
+    assert await _last_start(r, "call") == turns["c1"], "c1's start is the latest"
+
+
+async def _last_start(r, name):
+    """When the task's latest start was."""
+    return float(await r.get(worker.admission.limit_key("started", name)))
 
 
 async def test_7b_a_retry_takes_a_new_turn(env):
@@ -619,7 +627,7 @@ async def test_7b_a_retry_takes_a_new_turn(env):
     await queueing.enqueue(r, payload)
     await run_one(r, tasks)
     assert await r.hget("task:c0", "status") == "RetryScheduled"
-    assert float(await r.get(worker.limit_key("started", "call"))) == pytest.approx(time.time(), abs=2),         "it started on its turn"
+    assert await _last_start(r, "call") == pytest.approx(time.time(), abs=2),         "it started on its turn"
     retry = json.loads((await r.zrange("delayed_tasks", 0, -1))[0])
     assert retry["rate_slot"] is None and retry["waits"] == 0
 
@@ -707,13 +715,13 @@ async def test_7c_running_jobs_report_progress(env, client, kind):
     tasks = {"work": {"handler": handler, "type": kind, "max_retries": 0}}
     await queueing.enqueue(r, queueing.new_payload("work", [], task_id="p1"))
     _, job = await _start(r, tasks)
-    assert await worker._flush_progress() == 1
+    assert await worker.runner._flush_progress() == 1
     info = (await client.get("/task/p1")).json()["result"]
     assert info["progress"] == 40.0 and info["progress_message"] == "loading"
     gate.set()
     await job
-    worker._progress.put("p1", 99, "late")              # a value that arrives after the job ended
-    assert await worker._flush_progress() == 0, "a finished job's progress isn't overwritten"
+    worker.run.progress.put("p1", 99, "late")              # a value that arrives after the job ended
+    assert await worker.runner._flush_progress() == 0, "a finished job's progress isn't overwritten"
     assert await r.hget("task:p1", "status") == "Success" and await r.hget("task:p1", "progress") == "40.0"
 
 
@@ -728,13 +736,13 @@ async def test_7c_cpu_tasks_report_progress_from_their_process(env, cpu_pool):
     await sem.acquire()
 
     async def go():
-        with patch.object(worker, "TASKS", tasks):
+        with patch.object(worker.conf, "TASKS", tasks):
             await worker.handle_task(raw, sem, asyncio.get_running_loop(), pool, ThreadPoolExecutor(2))
     job = asyncio.create_task(go())
     seen = set()
     while not job.done():
         await asyncio.sleep(0.1)
-        await worker._flush_progress()
+        await worker.runner._flush_progress()
         p = await r.hget("task:cpu1", "progress")
         if p and await r.hget("task:cpu1", "status") == "Processing":
             seen.add(p)
@@ -755,14 +763,14 @@ async def test_7c_a_retry_starts_from_zero(r):
 async def _cancel(client, task_id):
     res = await client.post(f"/task/{task_id}/cancel")
     assert res.status_code == 202, res.text
-    return await worker._check_cancel_requests()
+    return await worker.runner._check_cancel_requests()
 
 
 async def _cancelled_properly(r, task_id):
     info = await r.hgetall(f"task:{task_id}")
     assert info["status"] == "Cancelled", info
     assert info["cancelled_by"] and "cancelled" in info["note"].lower()
-    assert await r.llen(worker._processing_key()) == 0
+    assert await r.llen(worker.conf.processing_key()) == 0
     assert await r.zscore(queueing.FINISHED_KEY, task_id) is not None
     assert not await r.exists(f"cancel:{task_id}")
     return info
@@ -801,7 +809,7 @@ async def test_7d_a_running_cpu_job_has_its_process_stopped(env, client, cpu_poo
     await sem.acquire()
 
     async def go():
-        with patch.object(worker, "TASKS", tasks):
+        with patch.object(worker.conf, "TASKS", tasks):
             await worker.handle_task(raw, sem, asyncio.get_running_loop(), pool, ThreadPoolExecutor(2))
     job = asyncio.create_task(go())
     await asyncio.sleep(0.5)
@@ -815,7 +823,7 @@ async def test_7d_a_running_cpu_job_has_its_process_stopped(env, client, cpu_poo
     await queueing.enqueue(r, queueing.new_payload("steps", [1, 0], task_id="c2"))
     raw = await pop(r)
     await sem.acquire()
-    with patch.object(worker, "TASKS", tasks):
+    with patch.object(worker.conf, "TASKS", tasks):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), pool, ThreadPoolExecutor(2))
     assert await r.hget("task:c2", "status") == "Success"
     if before is not None:
@@ -837,7 +845,7 @@ async def test_7d_io_jobs_are_told_through_cancelled_and_their_result_is_ignored
         await sem.acquire()
 
         async def go(raw=raw, sem=sem):
-            with patch.object(worker, "TASKS", tasks):
+            with patch.object(worker.conf, "TASKS", tasks):
                 await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, io)
         asyncio.create_task(go())
     await asyncio.sleep(0.2)
@@ -864,11 +872,11 @@ async def test_7d_a_job_cancelled_just_after_a_worker_took_it_never_starts(env, 
     assert res.status_code == 202
     # The worker noticed the request while the job waited for a free thread or process.
     from pytaskq.context import Job
-    ctx = worker._jobs["q1"] = Job("q1", worker._progress.put)
-    assert await worker._check_cancel_requests() == 1 and ctx.cancel.is_set()
+    ctx = worker.run.jobs["q1"] = Job("q1", worker.run.progress.put)
+    assert await worker.runner._check_cancel_requests() == 1 and ctx.cancel.is_set()
     sem = asyncio.Semaphore(1)
     await sem.acquire()
-    with patch.object(worker, "TASKS", tasks), patch.object(worker.context, "Job", lambda *a, **k: ctx):
+    with patch.object(worker.conf, "TASKS", tasks), patch.object(context, "Job", lambda *a, **k: ctx):
         await worker.handle_task(raw, sem, asyncio.get_running_loop(), None, ThreadPoolExecutor(1))
     info = await _cancelled_properly(r, "q1")
     assert ran == [] and info["note"] == "Cancelled before it started."
@@ -882,7 +890,7 @@ async def test_7d_stopping_the_worker_still_puts_jobs_back(env):
     job.cancel()                                         # the shutdown grace period ran out
     await asyncio.gather(job, return_exceptions=True)
     assert await r.hget("task:s1", "status") == "Processing", "not marked Cancelled"
-    assert await r.llen(worker._processing_key()) == 1, "stays listed, so it's put back"
+    assert await r.llen(worker.conf.processing_key()) == 1, "stays listed, so it's put back"
 
 
 async def test_7d_finished_jobs_cant_be_cancelled_and_app_cancel_reports_it(env):
@@ -906,9 +914,9 @@ async def twin():
     import fakeredis
     server = fakeredis.FakeServer()
     r = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
-    bak_id = worker.WORKER_ID
-    worker.WORKER_ID = "test-worker"
-    worker._scanned_legacy = True
+    bak_id = worker.conf.WORKER_ID
+    worker.conf.WORKER_ID = "test-worker"
+    worker.leader._scanned_legacy = True
 
     async def keep_open():
         return None
@@ -917,7 +925,7 @@ async def twin():
                       lambda: fakeredis.FakeRedis(server=server, decode_responses=True)), \
          patch.object(r, "aclose", keep_open):
         yield r
-    worker.WORKER_ID = bak_id
+    worker.conf.WORKER_ID = bak_id
 
 
 async def _statuses(r, ids):
@@ -942,9 +950,9 @@ async def test_7e_a_paused_queue_keeps_its_jobs_until_resumed(twin):
     assert await queueing.pause_queue(r, "mail") is False, "already paused"
     mail = [(await send.delay(i))["task_id"] for i in range(2)]
     plain = (await other.delay(9))["task_id"]
-    with patch.object(worker, "TASKS", dict(app.TASKS)), patch.object(queueing, "PAUSE_CHECK", 0.2), \
-         patch.object(worker, "IO_WORKERS", 2), patch.object(worker, "CPU_WORKERS", 1), \
-         patch.object(worker, "QUEUES_OVERRIDE", "default,mail"):
+    with patch.object(worker.conf, "TASKS", dict(app.TASKS)), patch.object(queueing, "PAUSE_CHECK", 0.2), \
+         patch.object(worker.conf, "IO_WORKERS", 2), patch.object(worker.conf, "CPU_WORKERS", 1), \
+         patch.object(worker.conf, "QUEUES_OVERRIDE", "default,mail"):
         runner = asyncio.create_task(worker.consumer_task())
         try:
             for _ in range(40):
@@ -973,7 +981,7 @@ async def test_7e_a_paused_queue_keeps_its_jobs_until_resumed(twin):
                 await asyncio.sleep(0.05)
             assert await r.hget(f"task:{job}", "status") == "Success"
         finally:
-            worker.shutdown_event.set()
+            worker.state.shutdown_event.set()
             await asyncio.wait_for(runner, 10)
 
 
@@ -996,14 +1004,14 @@ async def test_7e_the_worker_logs_pauses_of_its_own_queues(env, caplog):
     import logging
     caplog.set_level(logging.INFO, logger="worker")
     r = env
-    worker.QUEUES = ["default", "mail"]
+    worker.conf.QUEUES = ["default", "mail"]
     await queueing.pause_queue(r, "other-app")
-    assert await worker._refresh_paused() is False, "not one of this worker's queues"
+    assert await worker.lifecycle._refresh_paused() is False, "not one of this worker's queues"
     await queueing.pause_queue(r, "mail")
-    assert await worker._refresh_paused() is True and worker._pause_changed.is_set()
+    assert await worker.lifecycle._refresh_paused() is True and worker.run.pause_changed.is_set()
     assert "Queue 'mail' was paused" in caplog.text
     await queueing.resume_queue(r, "mail")
-    assert await worker._refresh_paused() is True and "Queue 'mail' was resumed" in caplog.text
+    assert await worker.lifecycle._refresh_paused() is True and "Queue 'mail' was resumed" in caplog.text
 
 
 # ── 7f. Prometheus ───────────────────────────────────────────────────────────
@@ -1016,7 +1024,7 @@ async def test_7f_prometheus_metrics(env, client):
     await queueing.enqueue(r, queueing.new_payload("bad", []))
     await run_one(r, OK)                       # one success
     await queueing.pause_queue(r, "default")
-    await r.hset(worker.CRON_MISSED_KEY, mapping={"nightly": 2, "nightly:at": time.time()})
+    await r.hset(worker.leader.CRON_MISSED_KEY, mapping={"nightly": 2, "nightly:at": time.time()})
     res = await client.get("/metrics/prometheus")
     assert res.status_code == 200 and res.headers["content-type"].startswith("text/plain; version=0.0.4")
     body = res.text
@@ -1122,15 +1130,15 @@ async def test_7e_pausing_takes_effect_at_once_even_before_workers_notice(env):
     r = env
     await queueing.enqueue(r, queueing.new_payload("ok", [1], queue="mail", task_id="m1"))
     await queueing.pause_queue(r, "mail")
-    assert worker._paused == set(), "this worker hasn't refreshed its copy yet"
+    assert worker.run.paused == set(), "this worker hasn't refreshed its copy yet"
     for turn in range(3):
-        assert await r.eval(worker.PRIORITY_POP_SCRIPT, *worker.pop_call(["default", "mail"], turn)) is None
+        assert await r.eval(worker.PRIORITY_POP_MANY_SCRIPT, *worker.pop_many_call(["default", "mail"], turn, 1)) == [0]
     await queueing.enqueue(r, queueing.new_payload("ok", [2], task_id="d1"))
-    raw = await r.eval(worker.PRIORITY_POP_SCRIPT, *worker.pop_call(["default", "mail"], 0))
-    assert json.loads(raw)["task_id"] == "d1", "other queues are not affected"
+    got, raw = await r.eval(worker.PRIORITY_POP_MANY_SCRIPT, *worker.pop_many_call(["default", "mail"], 0, 1))
+    assert got == 1 and json.loads(raw)["task_id"] == "d1", "other queues are not affected"
     await queueing.resume_queue(r, "mail")
-    raw = await r.eval(worker.PRIORITY_POP_SCRIPT, *worker.pop_call(["mail", "default"], 0))
-    assert json.loads(raw)["task_id"] == "m1"
+    got, raw = await r.eval(worker.PRIORITY_POP_MANY_SCRIPT, *worker.pop_many_call(["mail", "default"], 0, 1))
+    assert got == 1 and json.loads(raw)["task_id"] == "m1"
 
 
 # ═════════════════════════════════════════════════════════════════════════════
