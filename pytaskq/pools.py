@@ -130,8 +130,14 @@ def _child_main(conn, modules: tuple) -> None:
         if job is None:
             return
         func, args, kwargs, *rest = job
+        task_id = rest[0] if rest else None
+        progress = _ChildProgress(conn)
         try:
-            value = context.call_task(_child_job(conn, rest[0] if rest else None), func, args, kwargs)
+            try:
+                value = context.call_task(context.Job(task_id, progress.report) if task_id else None,
+                                          func, args, kwargs)
+            finally:
+                progress.close()
         except BaseException as e:     # anything else that isn't an Exception: still the job's failure, as text
             if not isinstance(e, Exception):
                 e = context.TaskExited(f"The task raised {type(e).__name__}: {e}")
@@ -146,21 +152,40 @@ def _child_main(conn, modules: tuple) -> None:
 PROGRESS_EVERY = 0.2     # seconds between two progress messages from a CPU process (newer ones replace older)
 
 
-def _child_job(conn, task_id):
-    """The job context inside a CPU process: progress() goes to the worker through the pipe."""
-    if not task_id:
-        return None
-    last = [0.0]
+class _ChildProgress:
+    """
+    progress() inside a CPU process: sent to the worker through the pipe, at most every PROGRESS_EVERY
+    seconds. The newest value waits meanwhile; close() sends it, right before the job's reply.
+    """
 
-    def report(_, percent, message):
-        now = time.monotonic()
-        if now - last[0] >= PROGRESS_EVERY:
-            last[0] = now
-            try:
-                conn.send(("progress", percent, message))
-            except Exception:
-                pass
-    return context.Job(task_id, report)
+    def __init__(self, conn):
+        self.conn = conn
+        self.lock = threading.Lock()        # with_job() threads report too
+        self.sent_at = float("-inf")
+        self.waiting: Optional[tuple] = None
+        self.closed = False
+
+    def report(self, _, percent, message) -> None:
+        with self.lock:
+            if self.closed:
+                return              # a thread the job left behind: the pipe is the next job's now
+            old = self.waiting or (None, None)
+            self.waiting = (old[0] if percent is None else percent, old[1] if message is None else message)
+            if time.monotonic() - self.sent_at >= PROGRESS_EVERY:
+                self._send()
+
+    def close(self) -> None:
+        with self.lock:
+            if self.waiting is not None:
+                self._send()
+            self.closed = True
+
+    def _send(self) -> None:
+        waiting, self.waiting, self.sent_at = self.waiting, None, time.monotonic()
+        try:
+            self.conn.send(("progress", *(waiting or (None, None))))
+        except Exception:
+            pass
 
 
 def _raise_child_error(msg) -> None:

@@ -98,6 +98,23 @@ def raises_permanent():
     raise PermanentIsTrue("boom")
 
 
+def reports_quickly():
+    for i in range(50):
+        context.progress(i, f"step {i}")
+    context.progress(99, "almost")
+
+
+def reports_quickly_then_fails():
+    reports_quickly()
+    raise ValueError("bad row")
+
+
+def reports_the_number_then_the_words():
+    context.progress(5)
+    context.progress(40)
+    context.progress(message="sorting")
+
+
 async def _started():
     pass
 
@@ -207,3 +224,16 @@ async def test_a_worker_without_room_raises_instead_of_failing_the_job():
 async def test_only_permanent_set_to_true_stops_the_retries(place, func, name, permanent):
     outcome = await place(func)
     assert (outcome.error, outcome.permanent) == (f"{name}: boom", permanent)
+
+
+@pytest.mark.parametrize("func", [reports_quickly, reports_quickly_then_fails])
+async def test_the_last_progress_before_the_end_is_kept(place, func):
+    seen = context.Latest()
+    await place(func, job=context.Job("a1", seen.put, task_name="t"))
+    assert seen.take_one("a1")[:2] == (99.0, "almost")
+
+
+async def test_progress_waiting_to_be_sent_keeps_its_percentage(place):
+    seen = context.Latest()
+    await place(reports_the_number_then_the_words, job=context.Job("a1", seen.put, task_name="t"))
+    assert seen.take_one("a1")[:2] == (40.0, "sorting")
