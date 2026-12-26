@@ -103,8 +103,17 @@ class Unrecoverable(Exception):
 
 
 def is_permanent(exc: BaseException) -> bool:
-    """Whether retrying a job that raised `exc` can't help. The one test every path uses."""
-    return isinstance(exc, Unrecoverable) or bool(getattr(exc, "permanent", False))
+    """
+    Whether retrying a job that raised `exc` can't help. The one test every path uses. Besides
+    Unrecoverable, only `permanent = True` counts: another library's `permanent` may mean anything
+    else, or raise when it's read.
+    """
+    if isinstance(exc, Unrecoverable):
+        return True
+    try:
+        return getattr(exc, "permanent", False) is True
+    except Exception:
+        return False
 
 
 def cancelled() -> bool:

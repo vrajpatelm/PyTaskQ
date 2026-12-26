@@ -72,6 +72,32 @@ def _as_async(func):
     return task
 
 
+class PermanentRaises(Exception):
+    @property
+    def permanent(self):
+        raise RuntimeError("not today")
+
+
+class PermanentMeansSomethingElse(Exception):
+    permanent = "a string from another library"
+
+
+class PermanentIsTrue(Exception):
+    permanent = True
+
+
+def raises_unreadable_flag():
+    raise PermanentRaises("boom")
+
+
+def raises_other_flag():
+    raise PermanentMeansSomethingElse("boom")
+
+
+def raises_permanent():
+    raise PermanentIsTrue("boom")
+
+
 async def _started():
     pass
 
@@ -172,3 +198,12 @@ async def test_a_worker_without_room_raises_instead_of_failing_the_job():
             await attempt.run({"handler": returns_dict, "type": "cpu"}, [], {}, 1, _started, job, cpu=cpu, io=io)
     finally:
         await cpu.close(grace=0)
+
+
+@pytest.mark.parametrize("func, name, permanent", [
+    (raises_unreadable_flag, "PermanentRaises", False),
+    (raises_other_flag, "PermanentMeansSomethingElse", False),
+    (raises_permanent, "PermanentIsTrue", True)])
+async def test_only_permanent_set_to_true_stops_the_retries(place, func, name, permanent):
+    outcome = await place(func)
+    assert (outcome.error, outcome.permanent) == (f"{name}: boom", permanent)
