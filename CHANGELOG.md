@@ -16,6 +16,8 @@ Fixes what a break test and two 20-minute chaos soak tests found, and reorganise
 - **A CPU task whose return value couldn't be pickled ran again** although its work was done. The value is now stored as its text, as in IO and async tasks. Whatever goes wrong with a result, the finished job is Success and `result_dropped` says why.
 - **An exception with its own `permanent` attribute** could lose its retries, or kill the CPU process, when that attribute raised or was any truthy value. Only `permanent = True` counts now.
 - **CPU tasks lost their last `progress()`** when it came within 0.2 s of the one before.
+- **A job that reused the id of an earlier one could vanish.** When the earlier job's record had expired, what else it left in Redis still applied to the new one: it was dropped and stayed Queued forever (if the earlier one had timed out or been recovered), its record was deleted while it waited or ran, it was cancelled by the earlier job's cancel request, or a restarted workflow's later steps were. An id used again now starts clean.
+- **Jobs waiting inside a worker when Redis lost its data** ran but stayed Processing forever, their results discarded. The worker now writes their record back first, so they finish normally and are recovered if the worker dies.
 
 ### Changed
 - Running a job's code is one module, `pytaskq/worker/attempt.py`: whichever place the code runs in, it hands back a finished `Outcome` and the runner only saves it. The words used are in the new `GLOSSARY.md`.

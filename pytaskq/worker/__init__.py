@@ -73,6 +73,7 @@ from pytaskq.worker.runner import (  # noqa: E402,F401
 )
 from pytaskq.worker.state import run  # noqa: E402,F401
 from pytaskq.worker_scripts import (  # noqa: E402,F401  (worker.X_SCRIPT)
+    ADOPT_SCRIPT,
     CANCELLED_RUN_SCRIPT,
     COMPLETE_SCRIPT,
     FAIL_SCRIPT,

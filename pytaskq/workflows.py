@@ -331,6 +331,9 @@ async def start(r, plan: list[list[dict]], *, name: Optional[str] = None, on_fai
         pipe.zadd(INDEX_KEY, {wf_id: now})
         pipe.zremrangebyrank(INDEX_KEY, 0, -WORKFLOWS_KEPT - 1)
         pipe.zadd(RUNNING_KEY, {wf_id: now})
+        if workflow_id:
+            # An earlier workflow with this id that was cancelled left requests to cancel its unqueued steps.
+            pipe.delete(*(rkey(f"cancel:{step_id(wf_id, s, i)}") for s, st in enumerate(plan) for i in range(len(st))))
         await pipe.execute()
     await _queue_stage(r, wf_id, plan, 0)
     logger.info(f"[Workflow] Started {wf_id} ({fields['name']}): {fields['total_steps']} step(s) in "

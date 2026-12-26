@@ -84,7 +84,7 @@ async def put_back(r, worker_id: str, raw: str, note: str, side: str = "front", 
         if count and conf.MAX_RECOVERIES > 0:
             error = _recovery_error(conf.MAX_RECOVERIES)
             entry = json.dumps({**data, "error": error, "failed_at": clock.now()})
-            keys += [rkey("dlq"), queueing.FINISHED_KEY, rkey("stats:failed")]
+            keys += [rkey("dlq"), queueing.FINISHED_KEY, rkey("stats:failed"), rkey(f"cancel:{task_id}")]
             argv += [conf.MAX_RECOVERIES, entry, repr(clock.now()), int(settings.RESULT_TTL), max(0, settings.DLQ_LIMIT),
                      *queueing.keep_args(), error]
         result = PutBack(int(await r.eval(PUT_BACK_SCRIPT, len(keys), *keys, *argv)))

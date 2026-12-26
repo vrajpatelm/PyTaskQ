@@ -346,7 +346,8 @@ FINAL_STATUSES = ("Success", "DeadLetter", "Cancelled", "Failed")
 # flat. Also the time order for searching finished jobs.
 FINISHED_KEY = rkey("pytaskq:finished")
 
-# Lua: list a finished job and delete the oldest records beyond the cap.
+# Lua: list a finished job and delete the oldest records beyond the cap. A listed id can belong to a new job
+# by now (its old record expired and the id was used again): a record that isn't final is never deleted.
 KEEP_LUA = """
 local function pytaskq_keep(zkey, id, now, limit, task_prefix)
     redis.call('ZADD', zkey, now, id)
@@ -354,7 +355,12 @@ local function pytaskq_keep(zkey, id, now, limit, task_prefix)
         local extra = redis.call('ZCARD', zkey) - limit
         if extra > 0 then
             local old = redis.call('ZPOPMIN', zkey, extra)
-            for i = 1, #old, 2 do redis.call('DEL', task_prefix .. old[i]) end
+            for i = 1, #old, 2 do
+                local status = redis.call('HGET', task_prefix .. old[i], 'status')
+                if status == 'Success' or status == 'DeadLetter' or status == 'Cancelled' or status == 'Failed' then
+                    redis.call('DEL', task_prefix .. old[i])
+                end
+            end
         end
     end
 end
@@ -507,7 +513,8 @@ async def find_duplicate(r, key: Optional[str], payload: dict, delay_seconds: fl
 # Returns {1} queued, {2, record} idempotency key already used, {3} lock already taken, {0, waiting} full,
 #         {4, status} the task id belongs to a job that hasn't finished, {5, count} too many queues;
 #         a PYTASKQ_WRONGTYPE error (nothing written) when one of these keys holds another type.
-# Reusing the id of a finished job drops its old record, fence, history entry and cancel request.
+# Reusing the id of a finished job drops its old record, fence, history entry and cancel request. The fence and
+# the history entry can outlive the record (RESULT_TTL, FINISHED_JOBS_KEPT), so they go whether it's there or not.
 # A cancel request for an id with no record yet is kept: it stops a cancelled workflow's later steps.
 # The task hash has no expiry while the job waits: it gets RESULT_TTL when the job finishes.
 ENQUEUE_SCRIPT = WAKE_LUA + TYPE_LUA + """
@@ -547,11 +554,11 @@ if cap > 0 then
     if waiting >= cap then return {0, waiting} end
 end
 if previous then
-    redis.call('DEL', KEYS[2], KEYS[10])
+    redis.call('DEL', KEYS[2])
     if KEYS[13] then redis.call('DEL', KEYS[13]) end
-    redis.call('LREM', KEYS[3], 0, ARGV[10])
-    redis.call('ZREM', KEYS[11], ARGV[10])
 end
+local left = redis.call('DEL', KEYS[10]) + redis.call('ZREM', KEYS[11], ARGV[10])
+if previous or left > 0 then redis.call('LREM', KEYS[3], 0, ARGV[10]) end
 if ARGV[7] ~= '' then redis.call('SET', KEYS[5], ARGV[7], 'EX', tonumber(ARGV[8])) end
 if ARGV[2] == 'delayed' then
     redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])

@@ -166,6 +166,10 @@ Sometimes two attempts at the same job exist at once: a worker hangs and its job
 - **Or it already recorded this outcome**: a re-sent script after a lost reply. Each attempt has an id, stored on the record as `outcome_of`, so a repeat is recognised by identity, not guessed from the status.
 - **Or Redis lost everything about the job** (no record, no fence): no other attempt can exist, so the record is rebuilt.
 
+A job Redis lost *before* it started (it was waiting in the worker for a free slot) is adopted: the start script finds no record, so the worker lists the job as its own again and writes the record back, then starts it.
+
+**An id used again starts clean.** A job's keys don't expire together: its fence, its entry in the finished-jobs list and a cancel request can outlive its record. The enqueue script therefore removes the fence and the entry whether or not an old record is there, every way a job ends removes its cancel request, starting a workflow removes requests left for its step ids, and the history limit deletes only records of finished jobs.
+
 Each job also has a **fence token** that goes up whenever the job is taken away from an attempt (in the same script, before anything else) or an attempt times out. Starting a job and writing progress check it, so a stale attempt doesn't start or report progress either.
 
 ## The API

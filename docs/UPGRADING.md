@@ -6,6 +6,7 @@ No settings change and nothing in Redis needs converting. Workers of both versio
 
 - **A job cancelled while it runs now always ends Cancelled.** Before, if its code finished before its worker saw the request, it ended Success although `cancel()` had answered `"stopping"`. Its result is discarded. (A job whose code failed with no retries left is still a dead letter, with its error.)
 - **After Redis was unreachable for longer than `WORKER_HEARTBEAT_TTL`, dead workers' jobs are recovered up to one `WORKER_HEARTBEAT_TTL` later** than before: the leader first lets live workers send a heartbeat. Before, it treated every worker as dead and ran their jobs again.
+- **If you reuse job ids (`task_id=`) or workflow ids,** upgrade the processes that queue jobs (your app, the dashboard) as well as the workers: an id starts clean only when the process queuing it runs the new version. Mixed versions are safe meanwhile; they behave as before.
 - **If your tests patch the worker's internals:** `pytaskq/worker.py` is now the package `pytaskq/worker/`. What apps and the CLI use is still importable from `pytaskq.worker` (`consumer_task`, `set_tasks`, `handle_task`, the scripts). Settings and run state moved:
 
   | Was | Now |

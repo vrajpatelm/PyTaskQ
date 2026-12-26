@@ -24,6 +24,7 @@ from pytaskq.tracing import extract_trace_context, init_tracer
 from pytaskq.worker import admission, attempt, conf, recovery, retry, state
 from pytaskq.worker.state import run
 from pytaskq.worker_scripts import (
+    ADOPT_SCRIPT,
     CANCELLED_RUN_SCRIPT,
     COMPLETE_SCRIPT,
     FAIL_SCRIPT,
@@ -389,6 +390,13 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
                                         "worker_id", conf.WORKER_ID, "retry_count", tasks.retry_count,
                                         str(tasks.fence_token))))
             outcome = await retry.with_retries(write, "mark a job as started", task_id)
+            if outcome == Started.RECORD_GONE:
+                await retry.with_retries(
+                    lambda _: r.eval(ADOPT_SCRIPT, 2, conf.processing_key(), queueing.task_key(task_id),
+                                     task_json, task_id, repr(started_at)), "write a lost job's record back", task_id)
+                logger.warning(f"Task {task_id} ({tasks.task_name}): Redis lost its record while it waited in this "
+                               f"worker. It's written back and the job runs.")
+                outcome = await retry.with_retries(write, "mark a job as started", task_id)
             if outcome == Started.STALE:
                 started_at = None
                 raise admission.DropStaleCopy()

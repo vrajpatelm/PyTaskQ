@@ -27,6 +27,7 @@ class PutBack(IntEnum):
 
 class Started(IntEnum):
     """What STARTED_SCRIPT found when a job was about to start."""
+    RECORD_GONE = -2    # Redis lost the job's record while it waited here: ADOPT_SCRIPT first, then start it
     STALE = -1          # handed to another worker meanwhile: don't run it, don't touch its record
     CANCELLED = 0
     OK = 1
@@ -34,7 +35,7 @@ class Started(IntEnum):
 # A job's record is gone while it ran (Redis was flushed or lost its data): write its basic fields back
 # from the job itself, so its outcome isn't stored as a nameless half-record.
 REBUILD_LUA = """
-local function pytaskq_rebuild(hash, payload, now)
+local function pytaskq_rebuild(hash, payload, now, when)
     if redis.call('EXISTS', hash) == 1 then return end
     local ok, job = pcall(cjson.decode, payload)
     if not ok or type(job) ~= 'table' then return end
@@ -44,7 +45,7 @@ local function pytaskq_rebuild(hash, payload, now)
     end
     redis.call('HSET', hash, 'task_name', text(job['task_name'], '(unknown)'), 'queue', text(job['queue'], 'default'),
                'priority', text(job['priority'], 'default'), 'payload', payload, 'created_at', now,
-               'note', 'Its record was missing when it finished (Redis lost its data); rebuilt from the job.')
+               'note', 'Its record was missing when it ' .. when .. ' (Redis lost its data); rebuilt from the job.')
 end
 """
 
@@ -173,7 +174,7 @@ if owner == 'stale' then
     redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
     return 0
 end
-pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[6])
+pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[6], 'finished')
 local by = KEYS[7] and redis.call('GET', KEYS[7])
 if by then
     -- cancel() answered "stopping" while it ran: it ends Cancelled, even though its code got to the end
@@ -228,7 +229,7 @@ if owner == 'stale' then
     redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
     return 0
 end
-pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[10])
+pytaskq_rebuild(KEYS[3], ARGV[1], ARGV[10], 'finished')
 redis.pcall('INCR', KEYS[6])                       -- counters only: a broken one never loses a job
 redis.pcall('HINCRBY', KEYS[5], 'failed', 1)
 local trimmed = 0
@@ -257,7 +258,7 @@ return 1 + trimmed
 # Put a job from a processing list back on its queue, only if it's still listed
 # (a job that just finished is never queued again).
 # KEYS: processing list, fence, target list, task hash, queue-name set, the queue's wake list
-#       [, dlq, finished-jobs set, failed counter: only with a recovery limit]
+#       [, dlq, finished-jobs set, failed counter, the job's cancel request: only with a recovery limit]
 # ARGV: payload as listed, new payload, fence value read before ("" = none), new fence, note, "front" | "back",
 #       queue name [, recovery limit (0 = none), dead-letter entry, now, result TTL, dead-letter limit, jobs kept,
 #       task-key prefix, error]
@@ -293,6 +294,7 @@ if limit > 0 and status == 'Processing' then
         local id = redis.call('HGET', KEYS[4], 'task_id')
         if id then pytaskq_keep(KEYS[8], id, ARGV[10], tonumber(ARGV[13]), ARGV[14]) end
         redis.pcall('INCR', KEYS[9])
+        if KEYS[10] then redis.call('DEL', KEYS[10]) end
         redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
         return 3
     end
@@ -559,7 +561,7 @@ return 1
 # A job really starts: record it. (PERSIST first, so this works when Redis is full.)
 # KEYS: task hash [, cancel request [, fence]]   ARGV: field, value, … [, this attempt's fence token: with KEYS[3]]
 # Returns 1 started, 0 cancelled, -1 stale: the job was handed to another worker meanwhile (its fence
-# moved on), so this attempt must not run or touch the record.
+# moved on), so this attempt must not run or touch the record; -2 (only with KEYS[3]) the job has no record.
 STARTED_SCRIPT = """
 local unpack = unpack or table.unpack
 local last = #ARGV
@@ -570,10 +572,23 @@ if KEYS[3] then
 end
 -- Cancelled while it waited: don't start it.
 if KEYS[2] and redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+if KEYS[3] and redis.call('EXISTS', KEYS[1]) == 0 then return -2 end
 redis.call('PERSIST', KEYS[1])
 redis.call('HDEL', KEYS[1], 'progress', 'progress_message', 'progress_at', 'waiting_for')   -- a retry starts from zero
 redis.call('HSET', KEYS[1], unpack(ARGV, 1, last))
 redis.call('PUBLISH', '__PYTASKQ__events:global', 'update')
+return 1
+"""
+
+# Redis lost a job's record while the job waited in this worker (a restart without its data, a failover to a
+# replica that lagged). No other worker can have it, so this one lists it as its own again and writes its record
+# back: it runs, its outcome is saved, and it's recovered if this worker dies.
+# KEYS: processing list, task hash   ARGV: payload as listed, task id, now
+ADOPT_SCRIPT = REBUILD_LUA + """
+redis.call('LREM', KEYS[1], 1, ARGV[1])
+redis.call('LPUSH', KEYS[1], ARGV[1])
+pytaskq_rebuild(KEYS[2], ARGV[1], ARGV[3], 'started')
+redis.call('HSET', KEYS[2], 'task_id', ARGV[2])
 return 1
 """
 
