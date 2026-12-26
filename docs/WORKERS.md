@@ -89,9 +89,12 @@ A task can't stop or wedge the worker, whatever its code does:
 | The task… | What happens |
 |---|---|
 | calls `sys.exit()` / `exit()`, raises `KeyboardInterrupt` (any task type) | The job fails with `TaskExited` (and is retried or dead-lettered as usual); the worker carries on. Only the worker's own Ctrl+C / SIGTERM stops it. |
+| raises anything else that isn't an `Exception` (`GeneratorExit`, `gevent.Timeout`, `pytest.fail()`) | The same: `TaskExited`, naming what it raised. |
 | is an `async def` behind a plain decorator, or returns a coroutine | It runs as an async task; the coroutine is awaited. |
 | returns a generator | Its items are collected into a list (its code only runs when it's read). |
 | returns text with invalid UTF-8 (a file name from `os.listdir()`) or raises with it | Stored with `\udcff`-style escapes. |
+| returns a very big result, or raises an error whose message is slow to build | That work is done in the task's own thread or process (for async tasks, a separate thread), so other jobs carry on. For IO and CPU tasks it counts toward the job's `timeout`. With `MAX_RESULT_BYTES=0`, a very big IO or async result can still hold others up for a moment. |
+| returns something that can't be stored or sent (a lock, a socket, a very deep tree) | The job succeeds: its work is done. The result is stored as its text, or `result_dropped` says why not. |
 | raises with a huge message | The error is cut to `MAX_ERROR_BYTES` (4 KB, start and end kept) before it's stored or logged. |
 | returns `NaN`, a set, bytes, an object | Stored as `null` / its text, with a warning in the log. An object whose `__str__` raises is stored as `<unreadable Name>`; the job still succeeds. |
 | is an `async def` that catches `asyncio.CancelledError` and carries on | After a timeout or cancel it gets `CANCEL_GRACE` (5 s) to stop; then it's left running in the background with a warning, its slot is freed, and its result is ignored. At shutdown the worker exits without waiting for it. |

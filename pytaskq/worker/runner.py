@@ -420,8 +420,8 @@ async def _run(r, tasks, task_json, process_pool, thread_pool) -> None:
             if outcome.ended is attempt.Ended.TIMED_OUT:
                 await _timed_out(r, tasks, timeout, outcome.left_running)
             span.set_status(trace.StatusCode.ERROR, outcome.error[:1000])
-            if outcome.exception is not None:
-                span.record_exception(outcome.exception)
+            span.add_event("exception", {"exception.type": outcome.error_type, "exception.message": outcome.error,
+                                         "exception.stacktrace": outcome.traceback})
             status = await _record_failure(r, tasks, task_json, task_id, outcome.error, max_retries, outcome.permanent)
         _trace_status(span, status)
 
@@ -455,7 +455,7 @@ async def _record_success(r, tasks, task_json: str, outcome: attempt.Outcome, st
     run.finishing.add(task_id)
     await _flush_progress_of(task_id)       # the last progress() before it returned isn't lost
     encoded, dropped = outcome.result, outcome.dropped
-    if tasks.workflow:
+    if outcome.next_input is not None:
         # Kept with the job, so the leader's sweep can pass it on if this worker stops before
         # telling the workflow.
         if not settings.MAX_RESULT_BYTES or len(outcome.next_input) <= settings.MAX_RESULT_BYTES:
@@ -488,7 +488,10 @@ async def _record_success(r, tasks, task_json: str, outcome: attempt.Outcome, st
 
     logger.info(f"Task {task_id} completed successfully.")
     if tasks.workflow:
-        await _workflow_step(r, tasks, "ok", outcome.next_input)
+        if outcome.next_input is not None:
+            await _workflow_step(r, tasks, "ok", outcome.next_input)
+        else:
+            await _workflow_step(r, tasks, "failed", error=f"its result can't be passed to the next stage: {dropped}")
     if dropped:
         logger.warning(f"Task {task_id} succeeded but its result wasn't stored: {dropped}")
     # Webhook delivery is a queued job, so it gets retries.

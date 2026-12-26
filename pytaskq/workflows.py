@@ -401,11 +401,15 @@ async def stage_input(r, wf_id: str, stage: int) -> Any:
     return values[0] if int(size) == 1 else values
 
 
-def result_json(value: Any) -> str:
-    """A step's return value as JSON for the next stage (NaN → null, values JSON can't hold → their text)."""
+def result_json(value: Any, encoded: Optional[str] = None) -> str:
+    """
+    A step's return value as JSON for the next stage (NaN → null, values JSON can't hold → their text).
+    encoded: `value` as encode_result() stores it, when that's already known.
+    """
     if isinstance(value, str):
         return json.dumps(queueing.clean_text(value))
-    encoded = queueing.encode_result_noted(value)[0]
+    if encoded is None:
+        encoded = queueing.encode_result(value)
     try:
         json.loads(encoded)
         return encoded

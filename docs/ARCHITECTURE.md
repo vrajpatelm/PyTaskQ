@@ -34,6 +34,7 @@ PyTaskQ runs Python functions in the background. Your app queues a job, a worker
 | &nbsp;&nbsp;`leader.py` | Leader election, cron (with time zones), moving due delayed jobs and retries, the dead-worker sweep |
 | &nbsp;&nbsp;`retry.py` | Retrying a job's outcome write until Redis answers |
 | `pytaskq/worker_scripts.py` | The worker's Lua scripts (each one atomic step in Redis), with their KEYS/ARGV contracts |
+| `pytaskq/packing.py` | Turning what a task returned or raised into plain data (`Returned`, `Raised`), in the thread or process where it ran |
 | `pytaskq/pools.py` | Where task code runs: one process per CPU job (stopped at its timeout, replaced if it dies) and IO threads |
 | `pytaskq/core/clock.py` | Redis's clock, used for every time another machine compares against |
 | `pytaskq/core/redis_health.py` | Is Redis safe? Memory and eviction checks, the data-loss marker, and the "works when Redis is full" rule for scripts |
@@ -68,7 +69,9 @@ retries, and it always gives back the job's `max_concurrency` place.
 
 **Every attempt ends as an `Outcome`.** Task code runs in a CPU process, an IO thread or on the event loop.
 `attempt.run()` hides which: it runs the code with its timeout and cancel requests and returns how it
-ended, with the result as it will be stored or the error as text. The runner saves that and never touches
+ended, with the result as it will be stored or the error as text. The task's function is wrapped in
+`packing.Packed`, which does that work where the task ran, so a big result or a slow error message never
+holds up the event loop, and the task's own objects never cross from a CPU process. The runner saves that and never touches
 what the task returned or raised. A rule about results, errors or timeouts belongs in `attempt.py`, and
 `tests/test_attempt.py` checks each one in all three places.
 

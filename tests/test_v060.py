@@ -321,7 +321,7 @@ async def test_e2_any_outcome_that_cant_be_saved_becomes_a_dead_letter(env):
     r = env
     tasks = {"t": {"handler": lambda: "fine", "type": "io", "max_retries": 3}}
     await queueing.enqueue(r, queueing.new_payload("t", [], task_id="n1"))
-    with patch.object(worker.attempt, "_storable_result", side_effect=RuntimeError("cannot encode this")):
+    with patch.object(worker.runner, "_record_success", side_effect=RuntimeError("cannot encode this")):
         await run_one(r, tasks)
     info = await r.hgetall("task:n1")
     assert info["status"] == "DeadLetter" and "couldn't save this job's outcome" in info["error"]

@@ -17,8 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
-from pytaskq import context, workflows
-from pytaskq.core import queueing
+from pytaskq import context, packing
 from pytaskq.core.config import settings
 from pytaskq.pools import CpuPool, IoPool, PoolBroken, TaskTimeoutError
 from pytaskq.worker import conf, state
@@ -40,10 +39,11 @@ class Outcome:
     ended: Ended
     result: str = ""                                    # succeeded: as stored ("" when it was dropped)
     dropped: str = ""                                   # succeeded: why the result isn't stored, or ""
-    next_input: str = "null"                            # succeeded, workflow steps: the result for the next stage
+    next_input: Optional[str] = None                    # succeeded, workflow steps: the result for the next stage
     error: str = ""                                     # failed or timed out: "Type: message"
     permanent: bool = False                             # failed: retrying can't help
-    exception: Optional[BaseException] = None           # for the trace only
+    error_type: str = ""                                # failed or timed out, for the trace
+    traceback: str = ""                                 # the same
     left_running: Optional[asyncio.Future] = None       # timed out: its code, when it couldn't be stopped
 
 
@@ -73,49 +73,37 @@ async def run(entry: dict, args, kwargs, timeout: float, started: Callable[[], A
     place = _place_for(func, entry.get("type", "cpu"), cpu, io)
     if not place.can_take:
         raise AllThreadsStuck()
+    packed = packing.Packed(func, max(0, int(settings.MAX_RESULT_BYTES or 0)), workflow_step)
     try:
-        value = await _stoppable(place.execute(func, args, kwargs, timeout, started, job=job), job)
+        did = await _stoppable(place.execute(packed, args, kwargs, timeout, started, job=job), job)
     except (MustNotRun, PoolBroken):
         raise
     except JobCancelled:
         return Outcome(Ended.CANCELLED)
-    except Exception as e:
+    except Exception as e:                  # its place: a timeout, a dead process, a job that can't be sent to it
         return failed(e, job)
-    return _succeeded(value, workflow_step)
+    if isinstance(did, packing.Raised):
+        return Outcome(Ended.FAILED, error=did.error, permanent=did.permanent, error_type=did.type_name,
+                       traceback=did.traceback)
+    if did.changed:
+        _warn_changed(job, did.changed)
+    return Outcome(Ended.SUCCEEDED, result=did.result, dropped=did.dropped, next_input=did.next_input)
 
 
 def failed(exc: Exception, job: Optional[context.Job] = None) -> Outcome:
-    """The outcome of an attempt that raised `exc` (also for a job that couldn't be prepared to run)."""
+    """The outcome when PyTaskQ's own code raised `exc`: running the job, or preparing to."""
     timed_out = isinstance(exc, TaskTimeoutError)
-    return Outcome(Ended.TIMED_OUT if timed_out else Ended.FAILED, error=queueing.error_text(exc),
-                   permanent=context.is_permanent(exc), exception=exc,
+    what = packing.raised(exc)
+    return Outcome(Ended.TIMED_OUT if timed_out else Ended.FAILED, error=what.error, permanent=what.permanent,
+                   error_type=what.type_name, traceback=what.traceback,
                    left_running=getattr(job, "left_running", None) if timed_out else None)
 
 
-def _succeeded(value: Any, workflow_step: bool) -> Outcome:
-    result, dropped = _storable_result(value)
-    return Outcome(Ended.SUCCEEDED, result=result, dropped=dropped,
-                   next_input=workflows.result_json(value) if workflow_step else "null")
-
-
-def _storable_result(result) -> tuple[str, str]:
-    """(what to store as the result, why it was dropped or "").
-
-    Results over MAX_RESULT_BYTES aren't stored; the job still succeeds and the reason is recorded.
-    """
-    encoded, notes = queueing.encode_result_noted(result)
-    if notes:
-        what = {"nan": "NaN or Infinity, which JSON can't hold: stored as null",
-                "text": "values JSON can't hold (a set, bytes, an object…): stored as their text"}
-        logger.warning(f"A result contained {'; and '.join(what[n] for n in notes)}. "
-                       f"Return plain JSON types (dict, list, str, int, float, bool, None) to keep it exact.")
-    limit = settings.MAX_RESULT_BYTES
-    if limit and limit > 0:
-        size = len(encoded.encode("utf-8", "replace"))
-        if size > limit:
-            return "", (f"The result was {size:,} bytes, over MAX_RESULT_BYTES ({limit:,}), so it wasn't stored. "
-                        f"Save large output elsewhere (a file, S3) and return its location instead.")
-    return encoded, ""
+def _warn_changed(job: context.Job, changed) -> None:
+    what = {"nan": "NaN or Infinity, which JSON can't hold: stored as null",
+            "text": "values JSON can't hold (a set, bytes, an object…): stored as their text"}
+    logger.warning(f"The result of {job.task_name} ({job.task_id}) contained {'; and '.join(what[c] for c in changed)}. "
+                   f"Return plain JSON types (dict, list, str, int, float, bool, None) to keep it exact.")
 
 
 async def _stoppable(execute, job: context.Job):
@@ -156,7 +144,7 @@ class Place(Protocol):
     @property
     def can_take(self) -> bool: ...
 
-    async def execute(self, func: Callable, args, kwargs, timeout: float,
+    async def execute(self, func: packing.Packed, args, kwargs, timeout: float,
                       started: Callable[[], Awaitable[None]], job=None) -> Any: ...
 
 
@@ -179,11 +167,11 @@ def _wrap_executor(executor) -> IoPool:
 
 
 class OnTheLoop:
-    """Runs `async def` tasks on the worker's event loop."""
+    """Runs `async def` tasks on the worker's event loop, and packs what they did in a thread."""
 
     can_take = True
 
-    async def execute(self, func: Callable, args, kwargs, timeout: float,
+    async def execute(self, func: packing.Packed, args, kwargs, timeout: float,
                       started: Callable[[], Awaitable[None]], job=None) -> Any:
         task_id, task_name = job.task_id, job.task_name
         await started()
@@ -191,7 +179,7 @@ class OnTheLoop:
         began = time.monotonic()
         token = context._current.set(job)       # the task (and anything it starts) sees its own job
         try:
-            running = asyncio.ensure_future(context.acall_task(job, func, args, kwargs))
+            running = asyncio.ensure_future(context.acall_task(job, func.func, args, kwargs))
         finally:
             context._current.reset(token)
         try:
@@ -213,9 +201,15 @@ class OnTheLoop:
                                f"timeout: it blocked the event loop, so the timeout couldn't fire.")
             if running.cancelled():
                 raise asyncio.CancelledError()
-            return running.result()
+            try:
+                value = running.result()
+            except BaseException as e:
+                return await packing.off_the_loop(packing.raised, e)
         finally:
             worker_run.running_async.pop(task_id, None)
+        if packing.is_small(value):
+            return func.returned(value)
+        return await packing.off_the_loop(func.returned, value)
 
     @staticmethod
     async def _stop(running: asyncio.Future, job: context.Job, why: str) -> bool:
