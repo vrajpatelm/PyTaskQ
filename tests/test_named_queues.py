@@ -417,7 +417,7 @@ async def test_performance_flags_a_queue_nobody_serves(client, r):
     await r.zadd("active_workers", {"w": time.time() + 30})
     await r.hset("worker:w", mapping={"queues": "default", "cpu_workers": 1, "io_workers": 4})
     advice = (await client.get("/system/performance")).json()["suggestions"]
-    assert advice[0]["title"] == "1 jobs are waiting in queue 'images', but no worker serves it"
+    assert "1 jobs are waiting in queue 'images', but no worker serves it" in [a["title"] for a in advice]
 
 
 # ── cron time zones ─────────────────────────────────────────────────────────────

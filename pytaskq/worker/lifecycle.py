@@ -455,7 +455,7 @@ async def consumer_task():
                 _last_quick_retry = now_m
                 await asyncio.sleep(0.2)
                 continue
-            if run.say.ready(("main_loop_error", type(e)), 30):
+            if run.say.ready(("main_loop_error", type(e).__name__), 30):
                 logger.error(f"[Main loop] Can't take jobs: {redis_health.explain(e)}. Retrying every 5s...")
             await asyncio.sleep(5)
             continue
